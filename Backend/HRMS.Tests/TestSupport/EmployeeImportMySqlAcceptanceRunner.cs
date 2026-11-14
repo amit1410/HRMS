@@ -53,6 +53,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         using var credentialScope = EmployeeImportMySqlCredentialAdapter.BeginPromptSession(configuration);
         var completed = new List<string>();
         var checkpoints = new AcceptanceCheckpointTracker(configuration.ResultPath, configuration.RunId, completed);
+        var preparationDiagnostics = new EmployeeImportPreparationDiagnosticsState();
         (int ProcessedRows, int SuccessfulRows)? largeImport = null;
         var manifest = NewManifest(configuration);
         await EmployeeImportMySqlOwnershipManifest.WriteNewAsync(manifest, configuration.ManifestPath, cancellationToken);
@@ -92,7 +93,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             await VerifyMinioWorkbookStoreAsync(configuration, cancellationToken);
             completed.Add("S3-compatible encrypted workbook persistence, integrity, privacy, duplicate and key-rotation checks");
             stage = "employee-import worker execution";
-            largeImport = await VerifyMySqlOnboardingExecutionAsync(configuration, checkpoints, cancellationToken);
+            largeImport = await VerifyMySqlOnboardingExecutionAsync(configuration, checkpoints, preparationDiagnostics, cancellationToken);
             completed.Add("Durable prepare, confirm/queue, worker execution, generated code, audit association, and committed row outcomes");
             stage = "migration-down rollback";
             await MigrateDownAsync(configuration, cancellationToken);
@@ -100,11 +101,15 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            var failure = EmployeeImportMySqlFailureDiagnostics.Create(stage, exception, checkpoints.ActiveCheckpoint);
+            var failingCheckpoint = checkpoints.ActiveCheckpoint ?? CheckpointForStage(stage, checkpoints.LastCompletedCheckpoint);
+            var failure = EmployeeImportMySqlFailureDiagnostics.Create(stage, exception, failingCheckpoint) with
+            {
+                Preparation = preparationDiagnostics.Value
+            };
             await WriteResultAsync(configuration.ResultPath, new(configuration.RunId, "FAILED_RETAINED_FOR_REVIEW", completed,
                 "Provider acceptance failed; owned databases were retained for inspection.", failure,
                 LastCompletedCheckpoint: checkpoints.LastCompletedCheckpoint,
-                FailingCheckpoint: checkpoints.ActiveCheckpoint), CancellationToken.None);
+                FailingCheckpoint: failingCheckpoint), CancellationToken.None);
             throw new InvalidOperationException("Employee-import MySQL acceptance failed. The run-owned databases were retained; inspect the private manifest and results before any cleanup.");
         }
 
@@ -115,6 +120,15 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         await WriteResultAsync(configuration.ResultPath, result, cancellationToken);
         return result;
     }
+
+    private static string CheckpointForStage(string stage, string? lastCompleted) => stage switch
+    {
+        "employee-import worker execution" => "worker_execution",
+        "encrypted workbook storage verification" => "workbook_storage_verification",
+        "employee-import schema verification" => "schema_verification",
+        "migration-down rollback" => "migration_down_rollback",
+        _ => lastCompleted ?? "acceptance_setup"
+    };
 
     public async Task CleanupAsync(IReadOnlyDictionary<string, string?>? values = null, CancellationToken cancellationToken = default)
     {
@@ -240,8 +254,9 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         await context.Database.ExecuteSqlRawAsync("SELECT 1 FROM EmployeeImportRows LIMIT 0", ct);
     }
 
-    private static async Task<(int ProcessedRows, int SuccessfulRows)> VerifyMySqlOnboardingExecutionAsync(EmployeeImportMySqlAcceptanceConfiguration c, AcceptanceCheckpointTracker checkpoints, CancellationToken ct)
+    private static async Task<(int ProcessedRows, int SuccessfulRows)> VerifyMySqlOnboardingExecutionAsync(EmployeeImportMySqlAcceptanceConfiguration c, AcceptanceCheckpointTracker checkpoints, EmployeeImportPreparationDiagnosticsState preparationDiagnostics, CancellationToken ct)
     {
+        await checkpoints.BeginAsync("synthetic_tenant_creation");
         var tenantId = Guid.NewGuid();
         var userId = Guid.NewGuid();
         var shard = new Tenant
@@ -250,28 +265,96 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             Host = $"{tenantId:N}.f1.invalid", ShardKey = c.TenantDatabase,
             DatabaseProvider = DatabaseProviderType.MySql, Status = TenantStatus.Active
         };
-        await using (var catalog = CreateCatalogContext(c, c.CatalogDatabase))
+        await checkpoints.CompleteAsync();
+        await checkpoints.RunAsync("catalog_tenant_insert", async () =>
         {
+            await using var catalog = CreateCatalogContext(c, c.CatalogDatabase);
             catalog.Tenants.Add(shard);
             await catalog.SaveChangesAsync(ct);
-        }
+        });
         var tenant = new TestTenantContext(tenantId, userId);
-        await using (var db = CreateTenantContext(c, c.TenantDatabase))
+        await using (var db = CreateTenantContext(c, c.TenantDatabase, tenant))
         {
-            await DatabaseSeeder.SeedShardAsync(db, new IdentityPasswordHasher(), shard, ct,
-                configuration: new ConfigurationBuilder().Build(), isDevelopment: false);
-            var seededUser = await db.Users.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).Select(x => x.Id).FirstAsync(ct);
+            await checkpoints.RunAsync("shard_seeding", () => DatabaseSeeder.SeedShardAsync(db, new IdentityPasswordHasher(), shard, ct,
+                configuration: new ConfigurationBuilder().Build(), isDevelopment: false));
+            Guid seededUser = Guid.Empty;
+            await checkpoints.RunAsync("seeded_user_resolution", async () =>
+            {
+                var tenantUserIds = await db.Users.IgnoreQueryFilters()
+                    .Where(x => x.TenantId == tenantId)
+                    .Select(x => x.Id)
+                    .ToListAsync(ct);
+                if (tenantUserIds.Count == 0)
+                {
+                    // The synthetic tenant is intentionally absent from SeedData.Users. Provision one
+                    // non-production identity in this disposable shard so the real API path has a
+                    // tenant-owned subject without changing production seed data.
+                    db.Users.Add(new User
+                    {
+                        Id = userId,
+                        TenantId = tenantId,
+                        Email = $"employee-import-f1-{tenantId:N}@local.invalid",
+                        FirstName = "Employee Import F1",
+                        LastName = "Synthetic User",
+                        IsActive = true,
+                        PasswordHash = new IdentityPasswordHasher().Hash(Guid.NewGuid().ToString("N"))
+                    });
+                    await db.SaveChangesAsync(ct);
+                    tenantUserIds.Add(userId);
+                }
+
+                if (tenantUserIds.Count != 1)
+                    throw new InvalidOperationException("Synthetic acceptance tenant must have exactly one test user after shard seeding.");
+
+                seededUser = tenantUserIds[0];
+                var tenantAdminRoleId = SeedData.RoleId(RoleNames.TenantAdmin);
+                if (!await db.UserRoles.IgnoreQueryFilters().AnyAsync(x =>
+                        x.TenantId == tenantId && x.UserId == seededUser && x.RoleId == tenantAdminRoleId, ct))
+                {
+                    var assignment = new UserRole
+                    {
+                        Id = Guid.NewGuid(),
+                        UserId = seededUser,
+                        RoleId = tenantAdminRoleId,
+                        TenantId = tenantId,
+                        EffectiveFrom = DateOnly.FromDateTime(DateTime.UtcNow),
+                        AssignmentSource = RoleAssignmentSource.System,
+                        AssignedByUserId = seededUser,
+                        AssignmentReason = "Disposable employee-import F1 acceptance identity",
+                        CreatedAtUtc = DateTime.UtcNow
+                    };
+                    db.UserRoles.Add(assignment);
+                    db.UserRoleAssignmentEvents.Add(new UserRoleAssignmentEvent
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = tenantId,
+                        AssignmentId = assignment.Id,
+                        UserId = seededUser,
+                        RoleId = tenantAdminRoleId,
+                        EventType = UserRoleAssignmentEventType.Assigned,
+                        EffectiveFrom = assignment.EffectiveFrom,
+                        AssignmentSource = assignment.AssignmentSource,
+                        Reason = assignment.AssignmentReason,
+                        PerformedByUserId = seededUser,
+                        OccurredAtUtc = assignment.CreatedAtUtc
+                    });
+                    await db.SaveChangesAsync(ct);
+                }
+            });
             tenant.UserId = seededUser;
             var authorization = new AcceptanceAuthorization(Permissions.Employee.Import, Permissions.Employee.Create,
                 Permissions.EmployeeSensitive.Edit, Permissions.EmploymentHistory.Change);
             var clock = TimeProvider.System;
             var codeService = new EmployeeCodeConfigurationService(db, tenant, new EmployeeCodeConfigurationRequestValidator());
-            var codeConfig = await codeService.SaveAsync(new EmployeeCodeConfigurationRequest
+            await checkpoints.RunAsync("employee_code_configuration", async () =>
             {
-                AutoGenerate = true, AssignmentMode = EmployeeCodeAssignmentMode.Auto, GenerationMethod = EmployeeCodeGenerationMethod.Simple,
-                Prefix = "F1", Separator = "-", NextNumber = 1, Padding = 5, EffectiveFrom = DateOnly.FromDateTime(DateTime.UtcNow)
-            }, ct);
-            if (!codeConfig.Succeeded) throw new InvalidOperationException("Synthetic employee-code configuration could not be established.");
+                var codeConfig = await codeService.SaveAsync(new EmployeeCodeConfigurationRequest
+                {
+                    AutoGenerate = true, AssignmentMode = EmployeeCodeAssignmentMode.Auto, GenerationMethod = EmployeeCodeGenerationMethod.Simple,
+                    Prefix = "F1", Separator = "-", NextNumber = 1, Padding = 5, EffectiveFrom = DateOnly.FromDateTime(DateTime.UtcNow)
+                }, ct);
+                if (!codeConfig.Succeeded) throw new InvalidOperationException("Synthetic employee-code configuration could not be established.");
+            });
 
             var jobStatus = new JobStatusService(db, tenant, authorization, clock);
             var employment = new EmployeeEmploymentService(db, tenant, authorization, Microsoft.Extensions.Logging.Abstractions.NullLogger<EmployeeEmploymentService>.Instance,
@@ -289,66 +372,135 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                     new EmployeeImportWorkbookCipher(storeConfig))
                 : CreateS3Store(storeConfig, storageOptions, tenant, clock);
             var execution = new EmployeeBulkImportExecutionService(db, tenant, validation, persistence, workbookStore, employeeService, workerContext);
-            var template = await new EmployeeBulkUploadTemplateService(db, tenant).GenerateAsync(ct);
-            if (!template.Succeeded) throw new InvalidOperationException("Synthetic workbook template generation failed.");
-            using var workbook = new XLWorkbook(new MemoryStream(template.Value!));
-            var sheet = workbook.Worksheet("Employees");
-            var columns = sheet.Row(1).CellsUsed().ToDictionary(x => x.GetString(), x => x.Address.ColumnNumber);
-            var designation = await db.Designations.IgnoreQueryFilters().Where(x => x.TenantId == tenantId && x.IsActive).Select(x => x.Code).FirstAsync(ct);
-            var department = await db.Departments.IgnoreQueryFilters().Where(x => x.TenantId == tenantId && x.IsActive).Select(x => x.Code).FirstAsync(ct);
-            var initialNames = new[] { "SyntheticF1A", "SyntheticF1B", "SyntheticF1C" };
-            AddSyntheticRows(sheet, columns, department, designation, initialNames, RandomNumberGenerator.GetInt32(0, 10000));
-            var sensitiveIdentifiers = initialNames.SelectMany((_, index) => new[]
+            Result<byte[]>? template = null;
+            await checkpoints.RunAsync("template_creation", async () =>
             {
-                sheet.Cell(index + 2, columns["Aadhaar Number *"]).GetString(),
-                sheet.Cell(index + 2, columns["PAN *"]).GetString()
-            }).ToArray();
-            using var stream = new MemoryStream(); workbook.SaveAs(stream); var bytes = stream.ToArray();
-            var before = await db.Employees.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId, ct);
-            using var input = new MemoryStream(bytes, writable: false);
-            var prepared = await execution.PrepareAsync(input, "synthetic-f1.xlsx", ct);
-            if (!prepared.Succeeded) throw new InvalidOperationException("Synthetic employee import preparation failed validation.");
-            if (await db.Employees.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId, ct) != before)
-                throw new InvalidOperationException("Preparation created an employee before confirmation.");
+                template = await new EmployeeBulkUploadTemplateService(db, tenant).GenerateAsync(ct);
+                if (!template.Succeeded) throw new InvalidOperationException("Synthetic workbook template generation failed.");
+            });
+            (XLWorkbook Workbook, IXLWorksheet Sheet, IReadOnlyDictionary<string, int> Columns)? loadedWorkbook = null;
+            await checkpoints.RunAsync("workbook_template_loading", () =>
+            {
+                loadedWorkbook = LoadSyntheticWorkbook(template!.Value!);
+                return Task.CompletedTask;
+            });
+            using var workbook = loadedWorkbook!.Value.Workbook;
+            var sheet = loadedWorkbook.Value.Sheet;
+            var columns = loadedWorkbook.Value.Columns;
+            var designation = string.Empty;
+            await checkpoints.RunAsync("designation_resolution", async () =>
+            {
+                designation = await EmployeeImportAcceptanceMasterData.ResolveDesignationAsync(db, tenantId, ct);
+            });
+            var department = string.Empty;
+            await checkpoints.RunAsync("department_resolution", async () =>
+            {
+                department = await EmployeeImportAcceptanceMasterData.ResolveDepartmentAsync(db, tenantId, ct);
+            });
+            var initialNames = new[] { "SyntheticF1A", "SyntheticF1B", "SyntheticF1C" };
+            var sensitiveIdentifiers = Array.Empty<string>();
+            await checkpoints.RunAsync("synthetic_rows_generation", () =>
+            {
+                AddSyntheticRows(sheet, columns, department, designation, initialNames, RandomNumberGenerator.GetInt32(0, 10000));
+                sensitiveIdentifiers = initialNames.SelectMany((_, index) => new[]
+                {
+                    sheet.Cell(index + 2, columns["Aadhaar Number *"]).GetString(),
+                    sheet.Cell(index + 2, columns["PAN *"]).GetString()
+                }).ToArray();
+                return Task.CompletedTask;
+            });
+            byte[] bytes = [];
+            var before = 0;
+            Result<EmployeeBulkImportPreparationDto>? prepared = null;
+            await checkpoints.RunAsync("workbook_serialization", () =>
+            {
+                using var stream = new MemoryStream(); workbook.SaveAs(stream); bytes = stream.ToArray();
+                if (bytes.Length == 0) throw new InvalidOperationException("Synthetic workbook serialization produced no bytes.");
+                return Task.CompletedTask;
+            });
+            await checkpoints.RunAsync("employee_count_before_prepare", async () =>
+            {
+                before = await db.Employees.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId, ct);
+            });
+            await checkpoints.RunAsync("workbook_validation", async () =>
+            {
+                using var input = new MemoryStream(bytes, writable: false);
+                var validationResult = await validation.ValidateForExecutionAsync(input, ct);
+                if (!validationResult.Succeeded)
+                {
+                    preparationDiagnostics.Value = EmployeeImportPreparationDiagnostics.FromValidation(validationResult);
+                    throw new InvalidOperationException("Synthetic employee workbook failed the read-only validation invariant.");
+                }
+                preparationDiagnostics.Value = EmployeeImportPreparationDiagnostics.FromValidation(validationResult);
+            });
+            await checkpoints.RunAsync("import_prepare_persistence", async () =>
+            {
+                using var input = new MemoryStream(bytes, writable: false);
+                prepared = await execution.PrepareAsync(input, "synthetic-f1.xlsx", ct);
+                if (!prepared.Succeeded)
+                {
+                    preparationDiagnostics.Value = EmployeeImportPreparationDiagnostics.FromPreparation(prepared, preparationDiagnostics.Value?.ExpectedRows);
+                    throw new InvalidOperationException("Synthetic employee import preparation returned a non-success result.");
+                }
+                preparationDiagnostics.Value = preparationDiagnostics.Value with
+                {
+                    ResultStatus = prepared.Status.ToString(),
+                    Category = "PreparationSucceeded",
+                    StableCode = "PREPARE_SUCCESS",
+                    ActualRows = prepared.Value.TotalRows
+                };
+            });
+            await checkpoints.RunAsync("prepare_no_employee_side_effects", async () =>
+            {
+                if (await db.Employees.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId, ct) != before)
+                    throw new InvalidOperationException("Preparation created an employee before confirmation.");
+            });
             var shardDescriptor = new ShardDescriptor(shard.Id, shard.TenantCode, shard.Host, shard.ShardKey, shard.Status, shard.DatabaseProvider);
-            await ConfirmOverHttpAsync(c, shardDescriptor, tenantId, seededUser, prepared.Value!, ct);
-            var confirmedState = await ReadOperationStateAsync(c, tenantId, prepared.Value.OperationId, ct);
-            if (confirmedState != EmployeeImportOperationState.Queued)
-                throw new InvalidOperationException("HTTP confirmation did not durably queue the import before worker startup.");
-            await using (var afterConfirmation = CreateTenantContext(c, c.TenantDatabase))
+            await checkpoints.RunAsync("http_confirmation", () => ConfirmOverHttpAsync(c, shardDescriptor, tenantId, seededUser, prepared!.Value!, ct));
+            await checkpoints.RunAsync("queued_state_verification", async () =>
+            {
+                var confirmedState = await ReadOperationStateAsync(c, tenantId, seededUser, prepared!.Value.OperationId, ct);
+                if (confirmedState != EmployeeImportOperationState.Queued)
+                    throw new InvalidOperationException("HTTP confirmation did not durably queue the import before worker startup.");
+                await using var afterConfirmation = CreateTenantContext(c, c.TenantDatabase, tenant);
                 if (await afterConfirmation.Employees.IgnoreQueryFilters().CountAsync(x => x.TenantId == tenantId, ct) != before)
                     throw new InvalidOperationException("HTTP 202 confirmation created employees before the isolated worker started.");
+            });
 
             // First isolated API host simulates a process interruption after row 2 commits and before row 3 starts.
             var interruptAtNextRow = new PauseAtRowStartInterceptor(3);
-            using (var interruptedHost = new EmployeeImportF1ApiFactory(c, workerEnabled: true,
-                       shard.TenantCode, prepared.Value.OperationId, interruptAtNextRow))
+            using var interruptedHost = new EmployeeImportF1ApiFactory(c, workerEnabled: true,
+                shard.TenantCode, prepared!.Value.OperationId, interruptAtNextRow);
+            await checkpoints.RunAsync("worker_startup", () => Task.CompletedTask);
             using (var interruptedClient = interruptedHost.CreateClientFor(shard.Host))
             {
                 interruptedClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", TestTokens.Create(seededUser, tenantId, shard.TenantCode,
                     permissions: [Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
-                await checkpoints.RunAsync("interruption_row2_committed", () => WaitForImportAsync(c, tenantId, prepared.Value.OperationId,
+                await checkpoints.RunAsync("row2_commit", () => WaitForImportAsync(c, tenantId, seededUser, prepared!.Value.OperationId,
                     async (context, operation) => operation.State == EmployeeImportOperationState.Processing &&
                         await context.EmployeeImportRows.IgnoreQueryFilters().AnyAsync(x => x.TenantId == tenantId && x.OperationId == operation.Id &&
                             x.ExcelRowNumber == 2 && x.Status == EmployeeImportRowStatus.Succeeded, ct), ct));
                 // Stop the isolated host while the worker is paused before row 3. Throwing from
                 // SaveChanges would be treated as a recoverable row failure by the worker and
                 // would not simulate a process interruption or preserve the processing lease.
-                await checkpoints.RunAsync("interruption_row3_paused", () => interruptAtNextRow.Entered.Task.WaitAsync(TimeSpan.FromSeconds(45), ct));
-                await checkpoints.RunAsync("interruption_host_shutdown_requested", () => interruptedHost.StopHostAsync(ct));
-                await checkpoints.RunAsync("interruption_cancellation_observed", () => interruptAtNextRow.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
+                await checkpoints.RunAsync("row3_pause", () => interruptAtNextRow.Entered.Task.WaitAsync(TimeSpan.FromSeconds(45), ct));
+                await checkpoints.RunAsync("host_shutdown", () => interruptedHost.StopHostAsync(ct));
+                await checkpoints.RunAsync("cancellation", () => interruptAtNextRow.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
             }
 
-            Guid oldLeaseId;
-            await using (var afterInterruption = CreateTenantContext(c, c.TenantDatabase))
+            var oldLeaseId = Guid.Empty;
+            var operationToExpire = prepared.Value.OperationId;
+            await using (var afterInterruption = CreateTenantContext(c, c.TenantDatabase, tenant))
             {
-                await checkpoints.BeginAsync("interruption_lease_retained");
-                var interrupted = await afterInterruption.EmployeeImportOperations.IgnoreQueryFilters().SingleAsync(x => x.Id == prepared.Value.OperationId, ct);
-                if (interrupted.State != EmployeeImportOperationState.Processing || interrupted.ClaimLeaseId is null)
-                    throw new InvalidOperationException("Interrupted import did not retain a recoverable processing lease.");
-                oldLeaseId = interrupted.ClaimLeaseId.Value;
-                await checkpoints.CompleteAsync();
-                await checkpoints.RunAsync("interruption_lease_expired", () => ExpireLeaseAsync(c, tenantId, interrupted.Id, ct));
+                await checkpoints.RunAsync("lease_retention", async () =>
+                {
+                    var interrupted = await afterInterruption.EmployeeImportOperations.IgnoreQueryFilters().SingleAsync(x => x.Id == prepared!.Value.OperationId, ct);
+                    if (interrupted.State != EmployeeImportOperationState.Processing || interrupted.ClaimLeaseId is null)
+                        throw new InvalidOperationException("Interrupted import did not retain a recoverable processing lease.");
+                    oldLeaseId = interrupted.ClaimLeaseId.Value;
+                    operationToExpire = interrupted.Id;
+                });
+                await checkpoints.RunAsync("interruption_lease_expired", () => ExpireLeaseAsync(c, tenantId, operationToExpire, ct));
             }
 
             var pauseAtRecovery = new PauseAtRowStartInterceptor(3);
@@ -364,14 +516,15 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             concurrentClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", TestTokens.Create(seededUser, tenantId, shard.TenantCode,
                 permissions: [Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
 
-            await using var fencingDb = CreateTenantContext(c, c.TenantDatabase);
+            await using var fencingDb = CreateTenantContext(c, c.TenantDatabase, tenant);
             var stalePersistence = new EmployeeImportPersistenceService(fencingDb, tenant, clock);
-            await checkpoints.BeginAsync("recovery_worker_claimed_new_lease");
-            var currentLease = await fencingDb.EmployeeImportOperations.IgnoreQueryFilters().Where(x => x.Id == prepared.Value.OperationId)
-                .Select(x => x.ClaimLeaseId).SingleAsync(ct);
-            if (currentLease is null || currentLease == oldLeaseId)
-                throw new InvalidOperationException("Expired lease was not replaced by recovery worker ownership.");
-            await checkpoints.CompleteAsync();
+            await checkpoints.RunAsync("recovery_claim", async () =>
+            {
+                var currentLease = await fencingDb.EmployeeImportOperations.IgnoreQueryFilters().Where(x => x.Id == prepared!.Value.OperationId)
+                    .Select(x => x.ClaimLeaseId).SingleAsync(ct);
+                if (currentLease is null || currentLease == oldLeaseId)
+                    throw new InvalidOperationException("Expired lease was not replaced by recovery worker ownership.");
+            });
             await checkpoints.RunAsync("stale_worker_renewal_rejected", async () =>
             {
                 var staleRenewal = await stalePersistence.RenewClaimAsync(prepared.Value.OperationId, oldLeaseId, ct);
@@ -388,7 +541,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             }
 
             pauseAtRecovery.Release.TrySetResult();
-            await checkpoints.RunAsync("recovery_final_completion", () => WaitForImportAsync(c, tenantId, prepared.Value.OperationId,
+            await checkpoints.RunAsync("final_completion", () => WaitForImportAsync(c, tenantId, seededUser, prepared!.Value.OperationId,
                 (_, operation) => Task.FromResult(operation.State == EmployeeImportOperationState.Completed), ct));
             var status = await execution.GetStatusAsync(prepared.Value.OperationId, cancellationToken: ct);
             if (!status.Succeeded || status.Value!.State != "Completed" || status.Value.SucceededRows != 3 ||
@@ -427,9 +580,9 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                     throw new InvalidOperationException("A foreign tenant token read the run-owned import status through HTTP.");
             }
 
-            await using (var otherTenantDb = CreateTenantContext(c, c.TenantDatabase))
+            var otherTenant = new TestTenantContext(Guid.NewGuid(), Guid.NewGuid());
+            await using (var otherTenantDb = CreateTenantContext(c, c.TenantDatabase, otherTenant))
             {
-                var otherTenant = new TestTenantContext(Guid.NewGuid(), Guid.NewGuid());
                 var otherPersistence = new EmployeeImportPersistenceService(otherTenantDb, otherTenant, clock);
                 var crossTenantRead = await otherPersistence.GetAsync(prepared.Value.OperationId, ct);
                 if (crossTenantRead.Succeeded) throw new InvalidOperationException("A different tenant resolved this import operation.");
@@ -457,7 +610,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             {
                 partialClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", TestTokens.Create(seededUser, tenantId, shard.TenantCode,
                     permissions: [Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
-                await WaitForImportAsync(c, tenantId, partialPrepared.Value.OperationId,
+                await WaitForImportAsync(c, tenantId, seededUser, partialPrepared.Value.OperationId,
                     (_, operation) => Task.FromResult(operation.State == EmployeeImportOperationState.PartiallyCompleted), ct);
                 var partialStatus = await partialClient.GetAsync($"/api/employees/bulk-upload/{partialPrepared.Value.OperationId:D}", ct);
                 var partialBody = await partialStatus.Content.ReadAsStringAsync(ct);
@@ -465,7 +618,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                     !partialBody.Contains("SucceededRows\":1", StringComparison.OrdinalIgnoreCase) ||
                     !partialBody.Contains("FailedRows\":1", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Partial runtime failure did not produce accurate sanitized status counts.");
-                await using var partialDb = CreateTenantContext(c, c.TenantDatabase);
+                await using var partialDb = CreateTenantContext(c, c.TenantDatabase, tenant);
                 var partialOperation = await partialDb.EmployeeImportOperations.IgnoreQueryFilters()
                     .SingleAsync(x => x.TenantId == tenantId && x.Id == partialPrepared.Value.OperationId, ct);
                 if (partialOperation.SucceededRows != 1 || partialOperation.FailedRows != 1 || partialOperation.SkippedRows != 0)
@@ -473,7 +626,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             }
 
             // Fresh DbContext simulates process restart after the row transaction committed.
-            await using (var restartedDb = CreateTenantContext(c, c.TenantDatabase))
+            await using (var restartedDb = CreateTenantContext(c, c.TenantDatabase, tenant))
             {
                 var afterRestart = await restartedDb.Employees.IgnoreQueryFilters()
                     .CountAsync(x => x.TenantId == tenantId && initialNames.Contains(x.FirstName), ct);
@@ -492,8 +645,8 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             if (!(await persistence.CompletePreparationAsync(extra.Value.Id, prepLease, "Synthetic claim race", ct)).Succeeded ||
                 !(await persistence.EnqueueAsync(extra.Value.Id, extraTokenHash, ct)).Succeeded)
                 throw new InvalidOperationException("Synthetic claim-race operation could not be queued.");
-            await using var claimDbA = CreateTenantContext(c, c.TenantDatabase);
-            await using var claimDbB = CreateTenantContext(c, c.TenantDatabase);
+            await using var claimDbA = CreateTenantContext(c, c.TenantDatabase, tenant);
+            await using var claimDbB = CreateTenantContext(c, c.TenantDatabase, tenant);
             var claimA = new EmployeeImportPersistenceService(claimDbA, tenant, clock)
                 .ClaimQueuedOperationAsync(extra.Value.Id, Guid.NewGuid(), ct);
             var claimB = new EmployeeImportPersistenceService(claimDbB, tenant, clock)
@@ -711,6 +864,30 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         }
     }
 
+    private static (XLWorkbook Workbook, IXLWorksheet Sheet, IReadOnlyDictionary<string, int> Columns) LoadSyntheticWorkbook(byte[] templateBytes)
+    {
+        var workbook = new XLWorkbook(new MemoryStream(templateBytes, writable: false));
+        try
+        {
+            var sheet = workbook.Worksheet("Employees");
+            var columns = sheet.Row(1).CellsUsed().ToDictionary(x => x.GetString(), x => x.Address.ColumnNumber);
+            var requiredHeaders = new[]
+            {
+                "First Name *", "Last Name *", "Aadhaar Number *", "PAN *", "Date of Joining *",
+                "Job Status *", "Employment Effective From *", "Department Code *", "Designation Code *",
+                "Employment Change Reason *", "Employment Type *"
+            };
+            if (requiredHeaders.Any(header => !columns.ContainsKey(header)))
+                throw new InvalidOperationException("Synthetic employee workbook is missing a required Employees header.");
+            return (workbook, sheet, columns);
+        }
+        catch
+        {
+            workbook.Dispose();
+            throw;
+        }
+    }
+
     private static void AddSyntheticRows(IXLWorksheet sheet, IReadOnlyDictionary<string, int> columns, string departmentCode, string designationCode, IReadOnlyList<string> firstNames, int uniqueSeed)
     {
         var today = DateTime.UtcNow.Date;
@@ -753,23 +930,23 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
     }
 
     private static async Task<EmployeeImportOperationState> ReadOperationStateAsync(EmployeeImportMySqlAcceptanceConfiguration c,
-        Guid tenantId, Guid operationId, CancellationToken cancellationToken)
+        Guid tenantId, Guid userId, Guid operationId, CancellationToken cancellationToken)
     {
-        await using var context = CreateTenantContext(c, c.TenantDatabase);
-        return await context.EmployeeImportOperations.IgnoreQueryFilters()
-            .Where(x => x.TenantId == tenantId && x.Id == operationId).Select(x => x.State).SingleAsync(cancellationToken);
+        await using var context = CreateTenantContext(c, c.TenantDatabase, new TestTenantContext(tenantId, userId));
+        return await context.EmployeeImportOperations
+            .Where(x => x.Id == operationId).Select(x => x.State).SingleAsync(cancellationToken);
     }
 
-    private static async Task WaitForImportAsync(EmployeeImportMySqlAcceptanceConfiguration c, Guid tenantId, Guid operationId,
+    private static async Task WaitForImportAsync(EmployeeImportMySqlAcceptanceConfiguration c, Guid tenantId, Guid userId, Guid operationId,
         Func<HrmsDbContext, EmployeeImportOperation, Task<bool>> condition, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         while (!timeout.IsCancellationRequested)
         {
-            await using var context = CreateTenantContext(c, c.TenantDatabase);
-            var operation = await context.EmployeeImportOperations.IgnoreQueryFilters().AsNoTracking()
-                .SingleOrDefaultAsync(x => x.TenantId == tenantId && x.Id == operationId, timeout.Token);
+            await using var context = CreateTenantContext(c, c.TenantDatabase, new TestTenantContext(tenantId, userId));
+            var operation = await context.EmployeeImportOperations.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == operationId, timeout.Token);
             if (operation is not null && await condition(context, operation)) return;
             await Task.Delay(TimeSpan.FromMilliseconds(250), timeout.Token);
         }
@@ -779,7 +956,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
     private static async Task ExpireLeaseAsync(EmployeeImportMySqlAcceptanceConfiguration c, Guid tenantId, Guid operationId,
         CancellationToken cancellationToken)
     {
-        await using var context = CreateTenantContext(c, c.TenantDatabase);
+        await using var context = CreateTenantContext(c, c.TenantDatabase, new TestTenantContext(tenantId));
         var changed = await context.EmployeeImportOperations.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.Id == operationId)
             .ExecuteUpdateAsync(update => update.SetProperty(x => x.ClaimLeaseExpiresAtUtc, DateTime.UtcNow.AddMinutes(-1)), cancellationToken);
@@ -814,7 +991,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         }
     }
 
-    private sealed class AcceptanceCheckpointTracker(string resultPath, string runId, List<string> completedChecks)
+    internal sealed class AcceptanceCheckpointTracker(string resultPath, string runId, List<string> completedChecks)
     {
         public string? ActiveCheckpoint { get; private set; }
         public string? LastCompletedCheckpoint { get; private set; }
@@ -838,9 +1015,20 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         public async Task CompleteAsync()
         {
             if (ActiveCheckpoint is null) throw new InvalidOperationException("No active acceptance checkpoint exists.");
-            LastCompletedCheckpoint = ActiveCheckpoint;
+            var completed = ActiveCheckpoint;
+            LastCompletedCheckpoint = completed;
             ActiveCheckpoint = null;
-            await PersistAsync();
+            try
+            {
+                await PersistAsync();
+            }
+            catch
+            {
+                // The checkpoint that completed is still the operation most likely to have failed
+                // if result persistence itself breaks. Never turn that into an empty diagnostic.
+                ActiveCheckpoint = completed;
+                throw;
+            }
         }
 
         private Task PersistAsync() => WriteResultAsync(resultPath,
@@ -886,10 +1074,10 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         workerClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
             "Bearer", TestTokens.Create(seededUser, tenantId, shard.TenantCode,
                 permissions: [Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
-        await WaitForImportAsync(c, tenantId, prepared.Value.OperationId,
+        await WaitForImportAsync(c, tenantId, seededUser, prepared.Value.OperationId,
             (_, operation) => Task.FromResult(operation.State == EmployeeImportOperationState.PartiallyCompleted), ct);
 
-        await using var verificationDb = CreateTenantContext(c, c.TenantDatabase);
+        await using var verificationDb = CreateTenantContext(c, c.TenantDatabase, tenant);
         var imported = await verificationDb.Employees.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && firstNames.Contains(x.FirstName))
             .ToListAsync(ct);
@@ -966,8 +1154,9 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         throw new InvalidOperationException(message);
     }
 
-    private static HrmsDbContext CreateTenantContext(EmployeeImportMySqlAcceptanceConfiguration c, string db) =>
-        new(new DbContextOptionsBuilder<HrmsDbContext>().UseMySQL(Connection(c, db), x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlMigrations")).Options, new TestTenantContext());
+    private static HrmsDbContext CreateTenantContext(EmployeeImportMySqlAcceptanceConfiguration c, string db, TestTenantContext? tenant = null) =>
+        new(new DbContextOptionsBuilder<HrmsDbContext>().UseMySQL(Connection(c, db), x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlMigrations")).Options,
+            tenant ?? new TestTenantContext());
     private static HrmsCatalogDbContext CreateCatalogContext(EmployeeImportMySqlAcceptanceConfiguration c, string db) =>
         new(new DbContextOptionsBuilder<HrmsCatalogDbContext>().UseMySQL(Connection(c, db), x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlCatalogMigrations")).Options);
     private static string Connection(EmployeeImportMySqlAcceptanceConfiguration c, string db)
@@ -1019,6 +1208,125 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         public bool HasAnyPermission(params string[] requested) => requested.Any(granted.Contains);
     }
 }
+
+internal static class EmployeeImportAcceptanceMasterData
+{
+    public static async Task<string> ResolveDepartmentAsync(HrmsDbContext db, Guid tenantId, CancellationToken ct)
+    {
+        var code = await db.Departments.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.IsActive)
+            .OrderBy(x => x.Code)
+            .Select(x => x.Code)
+            .FirstOrDefaultAsync(ct);
+        if (!string.IsNullOrWhiteSpace(code))
+            return code;
+
+        var syntheticCode = $"F1SYN-DEPT-{tenantId:N}"[..20];
+        db.Departments.Add(new Department
+        {
+            Id = Guid.NewGuid(),
+            TenantId = tenantId,
+            Code = syntheticCode,
+            Name = "F1 Synthetic Department",
+            Description = "Disposable employee-import acceptance master data.",
+            IsActive = true
+        });
+        await db.SaveChangesAsync(ct);
+
+        var resolved = await db.Departments.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.IsActive && x.Code == syntheticCode)
+            .Select(x => x.Code)
+            .SingleOrDefaultAsync(ct);
+        return resolved ?? throw new InvalidOperationException("Synthetic acceptance tenant has no active department after disposable provisioning.");
+    }
+
+    public static async Task<string> ResolveDesignationAsync(HrmsDbContext db, Guid tenantId, CancellationToken ct)
+    {
+        var code = await db.Designations.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.IsActive)
+            .OrderBy(x => x.Code)
+            .Select(x => x.Code)
+            .FirstOrDefaultAsync(ct);
+        if (!string.IsNullOrWhiteSpace(code))
+            return code;
+
+        var syntheticCode = $"F1SYN-DES-{tenantId:N}"[..20];
+        db.Designations.Add(new Designation
+        {
+            Id = Guid.NewGuid(),
+            TenantId = tenantId,
+            Code = syntheticCode,
+            Name = "F1 Synthetic Designation",
+            Description = "Disposable employee-import acceptance master data.",
+            IsActive = true
+        });
+        await db.SaveChangesAsync(ct);
+
+        var resolved = await db.Designations.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId && x.IsActive && x.Code == syntheticCode)
+            .Select(x => x.Code)
+            .SingleOrDefaultAsync(ct);
+        return resolved ?? throw new InvalidOperationException("Synthetic acceptance tenant has no active designation after disposable provisioning.");
+    }
+}
+
+internal sealed class EmployeeImportPreparationDiagnosticsState
+{
+    public EmployeeImportPreparationDiagnostic? Value { get; set; }
+}
+
+internal static class EmployeeImportPreparationDiagnostics
+{
+    private static readonly HashSet<string> AllowedFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "file", "workbook", "Employees", "First Name *", "Last Name *", "Aadhaar Number *", "PAN *",
+        "Date of Joining *", "Job Status *", "Employment Effective From *", "Department Code *",
+        "Designation Code *", "Employment Change Reason *", "Employment Type *", "employee", "tenant",
+        "authorization", "storage", "database"
+    };
+
+    public static EmployeeImportPreparationDiagnostic FromValidation(Result<EmployeeBulkUploadValidationResult> result) =>
+        new(
+            result.Status.ToString(),
+            result.Succeeded ? "WorkbookValidationSucceeded" : Category(result.Status),
+            result.Succeeded ? "WORKBOOK_VALIDATION_SUCCESS" : $"WORKBOOK_VALIDATION_{result.Status.ToString().ToUpperInvariant()}",
+            Fields(result.Errors),
+            result.Value?.Preview.TotalRows,
+            result.Value?.ValidatedRows.Count);
+
+    public static EmployeeImportPreparationDiagnostic FromPreparation(Result<EmployeeBulkImportPreparationDto> result, int? expectedRows) =>
+        new(
+            result.Status.ToString(),
+            Category(result.Status),
+            $"PREPARE_{result.Status.ToString().ToUpperInvariant()}",
+            Fields(result.Errors),
+            expectedRows,
+            result.Value?.TotalRows);
+
+    private static string Category(ResultStatus status) => status switch
+    {
+        ResultStatus.ValidationFailed => "WorkbookValidation",
+        ResultStatus.Unauthorized or ResultStatus.Forbidden => "Authorization",
+        ResultStatus.Conflict => "PreparationPersistenceConflict",
+        ResultStatus.ServiceUnavailable => "PreparationStorageUnavailable",
+        _ => "PreparationFailure"
+    };
+
+    private static IReadOnlyList<string> Fields(IReadOnlyList<ValidationError>? errors) =>
+        (errors ?? []).Select(x => x.Field)
+            .Where(x => AllowedFields.Contains(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+}
+
+public sealed record EmployeeImportPreparationDiagnostic(
+    string ResultStatus,
+    string Category,
+    string StableCode,
+    IReadOnlyList<string> ValidationFields,
+    int? ExpectedRows,
+    int? ActualRows);
 
 public sealed record EmployeeImportMySqlRunResult(
     string RunId,
