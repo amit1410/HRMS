@@ -27,6 +27,7 @@ public sealed class EmployeeBulkUploadValidationTests
         using var context = harness.CreateContext();
         using var template = new MemoryStream(await new EmployeeBulkUploadTemplateService(context, harness.TenantContext).GenerateAsync().ContinueWith(x => x.Result.Value!));
         using var workbook = new XLWorkbook(template);
+        LegacyEmployeeImportWorkbook.RestoreInputHeaders(workbook);
         var sheet = workbook.Worksheet("Employees");
         var headers = sheet.Row(1).CellsUsed().ToDictionary(x => x.GetString(), x => x.Address.ColumnNumber);
         var designation = await context.Designations.AsNoTracking().Where(x => x.TenantId == Tenant && x.IsActive).Select(x => x.Code).FirstAsync();
@@ -384,6 +385,24 @@ public sealed class EmployeeBulkUploadValidationTests
     }
 
     [Fact]
+    public async Task Populated_child_sheet_is_rejected_until_child_import_mode_is_enabled()
+    {
+        using var harness = await OrganizationTestHarness.CreateAsync();
+        using var context = harness.CreateContext();
+        using var workbook = await ValidWorkbook(context, harness);
+        workbook.Worksheet("EmployeeFamily").Cell(2, 1).Value = "EMP-CHILD";
+        using var bytes = new MemoryStream();
+        workbook.SaveAs(bytes);
+        using var input = new MemoryStream(bytes.ToArray());
+
+        var result = await Service(context, harness).ValidateAsync(input);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("EmployeeFamily", result.Message, StringComparison.Ordinal);
+        Assert.Contains("not supported", result.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task Duplicate_personal_identifiers_and_emails_across_rows_are_detected()
     {
         using var harness = await OrganizationTestHarness.CreateAsync(); await ConfigureCode(harness); using var context = harness.CreateContext();
@@ -497,7 +516,12 @@ public sealed class EmployeeBulkUploadValidationTests
         Assert.True(result.Succeeded, result.Message);
     }
     private static EmployeeBulkUploadValidationService Service(HRMS.Infrastructure.Persistence.HrmsDbContext db, OrganizationTestHarness h) => new(db, h.TenantContext, new EmployeePersonalDetailsRequestValidator(), new EmployeeContactRequestValidator(), new EmploymentChangeRequestValidator());
-    private static async Task<XLWorkbook> Template(HRMS.Infrastructure.Persistence.HrmsDbContext db, OrganizationTestHarness h) => new(new MemoryStream(await new EmployeeBulkUploadTemplateService(db, h.TenantContext).GenerateAsync().ContinueWith(x => x.Result.Value!)));
+    private static async Task<XLWorkbook> Template(HRMS.Infrastructure.Persistence.HrmsDbContext db, OrganizationTestHarness h)
+    {
+        var workbook = new XLWorkbook(new MemoryStream((await new EmployeeBulkUploadTemplateService(db, h.TenantContext).GenerateAsync()).Value!));
+        LegacyEmployeeImportWorkbook.RestoreInputHeaders(workbook);
+        return workbook;
+    }
     private static async Task<XLWorkbook> ValidWorkbook(HRMS.Infrastructure.Persistence.HrmsDbContext db, OrganizationTestHarness h)
     {
         var workbook = await Template(db, h); var sheet = workbook.Worksheet("Employees");

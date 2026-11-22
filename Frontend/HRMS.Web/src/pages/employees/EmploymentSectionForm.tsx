@@ -240,6 +240,29 @@ export function EmploymentSectionForm({ employeeId, employeeCode = '', onSaved }
     [values.functionId],
   )
 
+  // The backend applies the same rule during import. Keep the form aligned by selecting
+  // a unique active child after a parent change, while leaving ambiguous optional levels blank.
+  useEffect(() => {
+    const options = subDepartments.data?.options ?? []
+    const unique = options.length === 1 ? options[0]?.value ?? '' : ''
+    if (values.departmentId && unique && !values.subDepartmentId) update('subDepartmentId', unique)
+  }, [subDepartments.data, values.departmentId, values.subDepartmentId])
+  useEffect(() => {
+    const options = sections.data?.options ?? []
+    const unique = options.length === 1 ? options[0]?.value ?? '' : ''
+    if (values.subDepartmentId && unique && !values.sectionId) update('sectionId', unique)
+  }, [sections.data, values.subDepartmentId, values.sectionId])
+  useEffect(() => {
+    const options = subSections.data?.options ?? []
+    const unique = options.length === 1 ? options[0]?.value ?? '' : ''
+    if (values.sectionId && unique && !values.subSectionId) update('subSectionId', unique)
+  }, [subSections.data, values.sectionId, values.subSectionId])
+  useEffect(() => {
+    const options = subFunctions.data?.options ?? []
+    const unique = options.length === 1 ? options[0]?.value ?? '' : ''
+    if (values.functionId && unique && !values.subFunctionId) update('subFunctionId', unique)
+  }, [subFunctions.data, values.functionId, values.subFunctionId])
+
   const grades = useApiQuery((signal) => loadGradeOptions({ activeOnly: true }, signal), [])
   const designations = useApiQuery((signal) => loadDesignationOptions({ activeOnly: true }, signal), [])
   const employeeTypes = useApiQuery((signal) => loadEmployeeTypeOptions({ activeOnly: true }, signal), [])

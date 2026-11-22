@@ -6,7 +6,6 @@ using Microsoft.EntityFrameworkCore;
 using MySql.Data.MySqlClient;
 using Xunit;
 using Xunit.Sdk;
-using Xunit.Abstractions;
 
 namespace HRMS.Tests;
 

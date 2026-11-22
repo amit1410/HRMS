@@ -9,6 +9,8 @@ public sealed class EmployeeImportOperation : BaseEntity, ITenantEntity
 {
     public Guid TenantId { get; set; }
     public Guid ImportBatchId { get; set; }
+    /// <summary>Requested import semantics. Existing rows default to CreateOnly for compatibility.</summary>
+    public EmployeeImportMode ImportMode { get; set; } = EmployeeImportMode.CreateOnly;
     public string WorkbookSha256 { get; set; } = string.Empty;
     public string ConfirmationTokenHash { get; set; } = string.Empty;
     public EmployeeImportOperationState State { get; private set; } = EmployeeImportOperationState.Prepared;

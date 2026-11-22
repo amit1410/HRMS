@@ -183,8 +183,9 @@ internal static class MigrationHost
         EmployeeImportMigrationGuard.ValidatePlanSelection(args.TenantOnly, args.TenantPlan, args.ApprovedMigrationOrder);
         if (args.LocalDevelopmentPolicy && (!args.TenantOnly || args.TenantPlan != EmployeeImportRecoveryAuditMigrationPlan.Name))
             throw new InvalidOperationException("The local-development policy is available only for the explicit WEB1 recovery-audit tenant plan.");
-        if (!args.Confirm || !args.BackupVerified || !args.RestoreReady)
-            throw new InvalidOperationException("Migrate requires --confirm, --backup-verified, and --restore-ready.");
+        var developmentSchemaPlan = args.TenantOnly && string.Equals(
+            args.TenantPlan, EmployeeImportSchemaDevelopmentMigrationPlan.Name, StringComparison.Ordinal);
+        ValidateMigratePrerequisites(args.Confirm, args.BackupVerified, args.RestoreReady, developmentSchemaPlan);
 
         if (args.TenantOnly)
         {
@@ -221,6 +222,12 @@ internal static class MigrationHost
         return 0;
     }
 
+    internal static void ValidateMigratePrerequisites(bool confirm, bool backupVerified, bool restoreReady, bool developmentSchemaPlan)
+    {
+        if (!confirm || (!developmentSchemaPlan && (!backupVerified || !restoreReady)))
+            throw new InvalidOperationException("Migrate requires --confirm, --backup-verified, and --restore-ready.");
+    }
+
     private static async Task MigrateTenantOnlyAsync(IConfiguration config, Arguments args)
     {
         if (args.TenantPlan is not null)
@@ -233,6 +240,16 @@ internal static class MigrationHost
             if (string.Equals(args.TenantPlan, EmployeeImportRecoveryAuditMigrationPlan.Name, StringComparison.Ordinal))
             {
                 await MigrateEmployeeImportRecoveryAuditTenantOnlyAsync(config, args);
+                return;
+            }
+            if (string.Equals(args.TenantPlan, EmployeeImportSchemaMigrationPlan.Name, StringComparison.Ordinal))
+            {
+                await MigrateEmployeeImportSchemaTenantOnlyAsync(config, args);
+                return;
+            }
+            if (string.Equals(args.TenantPlan, EmployeeImportSchemaDevelopmentMigrationPlan.Name, StringComparison.Ordinal))
+            {
+                await MigrateEmployeeImportSchemaDevelopmentTenantOnlyAsync(config, args);
                 return;
             }
             if (!string.Equals(args.TenantPlan, EmployeeImportMigrationPlan.Name, StringComparison.Ordinal))
@@ -403,6 +420,105 @@ internal static class MigrationHost
                 }, args.CancellationToken);
             await ReportAsync($"tenant {args.TenantCode} after", target.Tenant, args.CancellationToken);
             Console.WriteLine("EMPLOYEE IMPORT RECOVERY AUDIT TENANT-ONLY MIGRATE OK: catalog schema/history untouched; no seeding invoked.");
+        }
+    }
+
+    private static async Task MigrateEmployeeImportSchemaTenantOnlyAsync(IConfiguration config, Arguments args)
+    {
+        EmployeeImportSchemaMigrationGuard.ValidateTarget(args.TenantId, args.Catalog, args.TenantCode, args.ShardKey,
+            args.Database ?? "", args.Provider);
+        var allowedApprovals = config.GetSection("MigrationHost:AllowedApprovals").Get<string[]>() ?? [];
+        EmployeeImportSchemaMigrationGuard.ValidateApproval(args.Confirm, args.BackupVerified, args.BackupEncrypted,
+            args.RetentionApproved, args.RestoreReady, args.MaintenanceWindow, args.Approval,
+            args.Approval is not null && allowedApprovals.Contains(args.Approval, StringComparer.Ordinal),
+            args.BackupReference, args.RestoreTestReference);
+
+        var expectedAllowlist = $"{EmployeeImportSchemaMigrationPlan.TenantCode}:{EmployeeImportSchemaMigrationPlan.TenantId}:{EmployeeImportSchemaMigrationPlan.ShardKey}:{EmployeeImportSchemaMigrationPlan.Database}";
+        var tenantAllowlist = config.GetSection("MigrationHost:AllowedTenants").Get<string[]>() ?? [];
+        if (!tenantAllowlist.Contains(expectedAllowlist, StringComparer.Ordinal))
+            throw new InvalidOperationException("Employee Import schema target is not in MigrationHost:AllowedTenants.");
+
+        var target = await OpenTargetAsync(config, args);
+        await using (target.Catalog)
+        await using (target.Tenant)
+        {
+            await CheckIdentityAsync(target, args);
+            await VerifyEmployeeCodeAuditTenantHostAsync(target.Catalog, args.TenantId, args.CancellationToken);
+            EnsureTenantDatabase(target.Tenant, EmployeeImportSchemaMigrationPlan.Database);
+            await EmployeeCodeAuditMigrationWorkflow.ExecuteAsync(
+                async token =>
+                {
+                    await CheckIdentityAsync(target, args);
+                    await VerifyEmployeeCodeAuditTenantHostAsync(target.Catalog, args.TenantId, token);
+                    EnsureTenantDatabase(target.Tenant, EmployeeImportSchemaMigrationPlan.Database);
+                    var pending = await PendingAsync(target.Tenant, token);
+                    var applied = (await target.Tenant.Database.GetAppliedMigrationsAsync(token)).ToArray();
+                    var known = target.Tenant.Database.GetMigrations().ToArray();
+                    for (var i = 0; i < applied.Length; i++)
+                        if (i >= known.Length || !string.Equals(applied[i], known[i], StringComparison.Ordinal))
+                            throw new InvalidOperationException($"Tenant migration history is not a known prefix at '{applied[i]}'.");
+                    EmployeeImportSchemaMigrationGuard.ValidatePending(pending);
+                    EmployeeImportSchemaMigrationGuard.ValidateRecoveryAuditAbsent(
+                        await RecoveryAuditTableExistsAsync(target.Tenant, token));
+                    return (pending, true);
+                },
+                token => MigrationLock.AcquireAsync(target.Tenant, $"tenant-{args.TenantId}", token),
+                async (state, token) => await TenantOnlyMigrationExecutor.ExecuteExactlyAsync(
+                    target.Tenant, state.Pending, EmployeeImportSchemaMigrationPlan.OrderedMigrationIds, token),
+                args.CancellationToken);
+            await ReportAsync($"tenant {args.TenantCode} after", target.Tenant, args.CancellationToken);
+            Console.WriteLine("EMPLOYEE IMPORT SCHEMA TENANT-ONLY MIGRATE OK: catalog schema/history untouched; exact recovery-audit and import-schema chain applied.");
+        }
+    }
+
+    private static async Task MigrateEmployeeImportSchemaDevelopmentTenantOnlyAsync(IConfiguration config, Arguments args)
+    {
+        var local = config.GetSection("MigrationHost:LocalDevelopment");
+        if (!string.Equals(local["Enabled"], "true", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The disposable local development migration plan is not enabled.");
+
+        var target = await OpenTargetAsync(config, args);
+        await using (target.Catalog)
+        await using (target.Tenant)
+        {
+            var tenantConnection = new MySqlConnectionStringBuilder(target.Tenant.Database.GetDbConnection().ConnectionString);
+            var catalogConnection = new MySqlConnectionStringBuilder(target.Catalog.Database.GetDbConnection().ConnectionString);
+            var catalogIdentity = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Catalog, args.CancellationToken);
+            var tenantIdentity = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Tenant, args.CancellationToken);
+            EmployeeImportSchemaDevelopmentMigrationGuard.ValidateContext(
+                args.DevLocal, args.Confirm, args.ActualHostEnvironment, args.Environment,
+                Environment.MachineName, local["MachineName"] ?? "", tenantConnection.Server, tenantConnection.Port,
+                uint.TryParse(local["Port"], out var expectedPort) ? expectedPort : 0,
+                tenantIdentity.ServerUuid, local["MySqlServerUuid"] ?? "", args.TenantId, args.TenantCode, args.ShardKey,
+                catalogIdentity.Database, tenantIdentity.Database, args.Provider);
+            if (!tenantIdentity.ServerUuid.Equals(catalogIdentity.ServerUuid, StringComparison.OrdinalIgnoreCase) ||
+                catalogConnection.Server != tenantConnection.Server || catalogConnection.Port != tenantConnection.Port)
+                throw new InvalidOperationException("Catalog and tenant do not resolve to the same registered local MySQL instance.");
+            await CheckIdentityAsync(target, args);
+            await VerifyEmployeeCodeAuditTenantHostAsync(target.Catalog, args.TenantId, args.CancellationToken);
+            EnsureTenantDatabase(target.Tenant, EmployeeImportSchemaDevelopmentMigrationPlan.Database);
+            EmployeeImportSchemaDevelopmentMigrationGuard.ValidateBackup(
+                args.DevBackupPath ?? "", args.DevBackupSha256 ?? "", local["BackupRoot"] ?? "");
+
+            await EmployeeCodeAuditMigrationWorkflow.ExecuteAsync(
+                async token =>
+                {
+                    await CheckIdentityAsync(target, args);
+                    var pending = await PendingAsync(target.Tenant, token);
+                    var applied = (await target.Tenant.Database.GetAppliedMigrationsAsync(token)).ToArray();
+                    var known = target.Tenant.Database.GetMigrations().ToArray();
+                    for (var i = 0; i < applied.Length; i++)
+                        if (i >= known.Length || !string.Equals(applied[i], known[i], StringComparison.Ordinal))
+                            throw new InvalidOperationException($"Tenant migration history is not a known prefix at '{applied[i]}'.");
+                    EmployeeImportSchemaDevelopmentMigrationGuard.ValidatePending(pending);
+                    return (pending, true);
+                },
+                token => MigrationLock.AcquireAsync(target.Tenant, $"tenant-{args.TenantId}", token),
+                async (state, token) => await TenantOnlyMigrationExecutor.ExecuteExactlyAsync(
+                    target.Tenant, state.Pending, EmployeeImportSchemaDevelopmentMigrationPlan.OrderedMigrationIds, token),
+                args.CancellationToken);
+            await ReportAsync($"tenant {args.TenantCode} after", target.Tenant, args.CancellationToken);
+            Console.WriteLine("EMPLOYEE IMPORT SCHEMA DEVELOPMENT TENANT-ONLY MIGRATE OK: catalog untouched; exact local three-migration chain applied.");
         }
     }
 
@@ -850,7 +966,7 @@ internal static class MigrationHost
     }
 
     private static DatabaseProviderType ParseProvider(string value) => Enum.TryParse<DatabaseProviderType>(value, true, out var provider) ? provider : throw new ArgumentException($"Unsupported provider '{value}'.");
-    private static void PrintUsage() => Console.WriteLine("hrms-migration-host validate|migrate --catalog NAME --tenant-id GUID --tenant-code CODE --shard KEY --provider MySql|SqlServer [--approved-migrations ID,...]\n  migrate additionally requires --confirm --backup-verified --restore-ready\n  migrate --tenant-only [--tenant-plan employee-import-web1|employee-code-audit-web1|employee-import-recovery-audit-web1] additionally requires --database NAME and plan-specific approval, backup and isolated-restore evidence\n  hrms-migration-host catalog-preflight|catalog-migrate --catalog NAME --provider MySql|SqlServer --environment ENV --approved-migrations ID,...\n  catalog-migrate additionally requires --confirm --backup-verified --backup-encrypted --retention-approved --restore-ready --isolated-restore-tested --approval APPROVAL-ID\n  verify-release --publish-dir DIR");
+    private static void PrintUsage() => Console.WriteLine("hrms-migration-host validate|migrate --catalog NAME --tenant-id GUID --tenant-code CODE --shard KEY --provider MySql|SqlServer [--approved-migrations ID,...]\n  migrate additionally requires --confirm --backup-verified --restore-ready\n  migrate --tenant-only [--tenant-plan employee-import-web1|employee-code-audit-web1|employee-import-recovery-audit-web1|employee-import-schema-web1|employee-import-schema-web1-dev] additionally requires --database NAME and plan-specific approval, backup and isolated-restore evidence\n  employee-import-schema-web1-dev additionally requires --environment Development --dev-local --confirm --backup-path PATH --backup-sha256 SHA256 and registered LocalDevelopment settings\n  hrms-migration-host catalog-preflight|catalog-migrate --catalog NAME --provider MySql|SqlServer --environment ENV --approved-migrations ID,...\n  catalog-migrate additionally requires --confirm --backup-verified --backup-encrypted --retention-approved --restore-ready --isolated-restore-tested --approval APPROVAL-ID\n  verify-release --publish-dir DIR");
 
     private sealed record Target(HrmsCatalogDbContext Catalog, HrmsDbContext Tenant, DatabaseProviderType Provider);
 }
@@ -882,13 +998,14 @@ internal sealed class Arguments
     public string Catalog => Required("catalog"); public Guid TenantId => Guid.Parse(Required("tenant-id")); public string TenantCode => Required("tenant-code"); public string ShardKey => Required("shard"); public string Provider => Required("provider"); public string Environment => Get("environment") ?? ""; public string? Approval => Get("approval"); public string? PublishDirectory => Get("publish-dir");
     public bool Confirm => Has("confirm"); public bool BackupVerified => Has("backup-verified"); public bool BackupEncrypted => Has("backup-encrypted"); public bool RetentionApproved => Has("retention-approved"); public bool RestoreReady => Has("restore-ready"); public bool IsolatedRestoreTested => Has("isolated-restore-tested"); public bool MaintenanceWindow => Has("maintenance-window"); public bool WorkersPaused => Has("workers-paused");
     public bool TenantOnly => Has("tenant-only"); public string? TenantPlan => Get("tenant-plan"); public string? Database => Get("database"); public string? BackupReference => Get("backup-reference"); public string? RestoreTestReference => Get("restore-test-reference");
+    public bool DevLocal => Has("dev-local"); public string? DevBackupPath => Get("backup-path"); public string? DevBackupSha256 => Get("backup-sha256");
     public bool LocalDevelopmentPolicy => Has("local-development-policy"); public string? LocalEvidencePath => Get("local-evidence"); public string? LocalPolicyApproval => Get("local-policy-approval");
     public string? Operator => Get("operator");
     public string? ExpectedEndpointHost => Get("expected-endpoint-host"); public string? ExpectedEndpointPort => Get("expected-endpoint-port"); public string? ExpectedServerHostname => Get("expected-server-hostname"); public string? ExpectedServerUuid => Get("expected-server-uuid");
     public IReadOnlySet<string> ApprovedMigrations => new HashSet<string>((Get("approved-migrations") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
     public IReadOnlyList<string> ApprovedMigrationOrder => Array.AsReadOnly((Get("approved-migrations") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
     public CancellationToken CancellationToken => CancellationToken.None;
-    public static Arguments Parse(string[] args) { var result = new Arguments { Command = args.FirstOrDefault()?.ToLowerInvariant() ?? "help" }; for (var i = 1; i < args.Length; i++) { var key = args[i].TrimStart('-'); if (key is "confirm" or "backup-verified" or "backup-encrypted" or "retention-approved" or "restore-ready" or "isolated-restore-tested" or "maintenance-window" or "workers-paused" or "tenant-only" or "local-development-policy") result._values[key] = "true"; else if (i + 1 < args.Length) result._values[key] = args[++i]; } return result; }
+    public static Arguments Parse(string[] args) { var result = new Arguments { Command = args.FirstOrDefault()?.ToLowerInvariant() ?? "help" }; for (var i = 1; i < args.Length; i++) { var key = args[i].TrimStart('-'); if (key is "confirm" or "backup-verified" or "backup-encrypted" or "retention-approved" or "restore-ready" or "isolated-restore-tested" or "maintenance-window" or "workers-paused" or "tenant-only" or "local-development-policy" or "dev-local") result._values[key] = "true"; else if (i + 1 < args.Length) result._values[key] = args[++i]; } return result; }
     private string Required(string key) => Get(key) ?? throw new ArgumentException($"--{key} is required."); private string? Get(string key) => _values.TryGetValue(key, out var value) ? value : null; private bool Has(string key) => _values.ContainsKey(key);
 }
 

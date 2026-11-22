@@ -8,6 +8,7 @@ public interface ILeaveRequestSubmissionRetryPolicy
 public interface IDatabaseTransientErrorClassifier
 {
     bool IsDeadlock(Exception exception);
+    bool IsCommandTimeout(Exception exception) => false;
 }
 
 /// <summary>Compatibility name retained while callers migrate to the provider-neutral classifier.</summary>

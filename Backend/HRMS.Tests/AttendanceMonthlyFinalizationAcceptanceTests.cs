@@ -11,7 +11,6 @@ using HRMS.Domain.Enums;
 using HRMS.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Xunit.Abstractions;
 
 namespace HRMS.Tests;
 

@@ -5,6 +5,11 @@ import { cspConnectSources } from './cspConnectSources.ts'
 const baseline = '<meta content="default-src \'self\'; connect-src \'self\' http://demo01.localhost:5080; img-src \'self\'">'
 
 describe('disposable browser acceptance CSP', () => {
+  it('allows the isolated workspace API on its separate local port', () => {
+    const result = applyAcceptanceConnectSrc(baseline, ['http://demo01.localhost:25082'])
+    expect(result).toContain("connect-src 'self' http://demo01.localhost:25082;")
+  })
+
   it('keeps the normal policy unchanged when no acceptance origins are supplied', () => {
     expect(applyAcceptanceConnectSrc(baseline, [])).toBe(baseline)
   })

@@ -119,16 +119,20 @@ public class TenantBrandingEndpointsTests : IClassFixture<HrmsApiFactory>
     /// means anything: two deserialized DTOs can compare equal while the JSON differs in a field name or a
     /// null that one body omits and the other spells out.
     /// <para>
-    /// DEMO02 is used here and nowhere else in this class, because the edit persists for the rest of the
-    /// fixture's life.
+    /// A private fixture keeps the opt-out from affecting the public branding cases.
     /// </para>
     /// </summary>
     [Fact]
     public async Task An_organization_that_has_opted_out_returns_the_same_bytes_as_an_unregistered_address()
     {
-        await SetBrandingPublicAsync(TestShards.Demo02Host, isPublic: false);
+        using var factory = new HrmsApiFactory();
+        using var scope = factory.Services.CreateScope();
+        var catalog = scope.ServiceProvider.GetRequiredService<HrmsCatalogDbContext>();
+        var branding = await catalog.TenantBranding.SingleAsync(b => b.Tenant!.Host == "demo02.localhost");
+        branding.IsPublic = false;
+        await catalog.SaveChangesAsync();
 
-        using var optedOut = _factory.CreateClientFor(HrmsApiFactory.Demo02Host);
+        using var optedOut = factory.CreateClientFor(HrmsApiFactory.Demo02Host);
         Assert.Equal(HttpStatusCode.NotFound, (await optedOut.GetAsync(Route)).StatusCode);
     }
 
@@ -217,12 +221,4 @@ public class TenantBrandingEndpointsTests : IClassFixture<HrmsApiFactory>
         return body.Data;
     }
 
-    private async Task SetBrandingPublicAsync(string host, bool isPublic)
-    {
-        using var scope = _factory.Services.CreateScope();
-        var catalog = scope.ServiceProvider.GetRequiredService<HrmsCatalogDbContext>();
-
-        (await catalog.TenantBranding.SingleAsync(b => b.Tenant!.Host == host)).IsPublic = isPublic;
-        await catalog.SaveChangesAsync();
-    }
 }

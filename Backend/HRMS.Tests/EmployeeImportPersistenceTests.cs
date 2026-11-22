@@ -17,6 +17,33 @@ public sealed class EmployeeImportPersistenceTests
     private static readonly Guid TenantId = SeedData.TenantIds.Demo01;
     private static readonly Guid UserId = SeedData.Users.First(x => x.TenantId == TenantId).Id;
 
+    [Theory]
+    [InlineData(EmployeeImportMode.UpdateOnly)]
+    [InlineData(EmployeeImportMode.Upsert)]
+    public async Task Import_mode_is_persisted_and_legacy_preparations_default_to_create_only(EmployeeImportMode mode)
+    {
+        using var database = await CreateDatabaseAsync();
+        var tenant = new TestTenantContext(TenantId, UserId);
+        using var db = database.CreateContext(tenant);
+        var service = Service(db, tenant);
+
+        var legacy = await service.BeginPreparationAsync(Hash, TokenHash, 1, Guid.NewGuid());
+        Assert.True(legacy.Succeeded, legacy.Message);
+        Assert.Equal(EmployeeImportMode.CreateOnly, legacy.Value!.ImportMode);
+
+        var target = Guid.NewGuid();
+        var targets = mode == EmployeeImportMode.Upsert ? new Dictionary<int, Guid> { [2] = target } : null;
+        var explicitMode = await service.BeginPreparationAsync(
+            new string('c', 64), new string('d', 64), 1, Guid.NewGuid(), "explicit-mode.xlsx", mode, upsertTargets: targets);
+        Assert.True(explicitMode.Succeeded, explicitMode.Message);
+        using var verify = database.CreateIsolatedContext(tenant);
+        var modes = await verify.EmployeeImportOperations.ToDictionaryAsync(x => x.Id, x => x.ImportMode);
+        Assert.Equal(EmployeeImportMode.CreateOnly, modes[legacy.Value.Id]);
+        Assert.Equal(mode, modes[explicitMode.Value!.Id]);
+        Assert.Equal(targets is null ? (Guid?)null : target, await verify.EmployeeImportRows
+            .Where(x => x.OperationId == explicitMode.Value.Id).Select(x => x.PreparedTargetEmployeeId).SingleAsync());
+    }
+
     [Fact]
     public async Task Preparation_and_completion_use_the_same_tenant_scoped_context()
     {

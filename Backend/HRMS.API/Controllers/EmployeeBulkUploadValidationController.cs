@@ -3,6 +3,7 @@ using HRMS.API.Security;
 using HRMS.Application.Abstractions;
 using HRMS.Application.Common;
 using HRMS.Domain.Authorization;
+using HRMS.Domain.Enums;
 using Microsoft.AspNetCore.Mvc;
 
 namespace HRMS.API.Controllers;
@@ -20,7 +21,8 @@ public sealed class EmployeeBulkUploadValidationController(IEmployeeBulkUploadVa
     [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
-    public async Task<IActionResult> Validate([FromForm] IFormFile? file, CancellationToken cancellationToken)
+    public async Task<IActionResult> Validate([FromForm] IFormFile? file, CancellationToken cancellationToken,
+        [FromForm] EmployeeImportMode mode = EmployeeImportMode.CreateOnly)
     {
         Response.Headers.CacheControl = "no-store";
         if (file is null || file.Length == 0) return BadRequest(new ApiResponse { Message = "An XLSX workbook is required." });
@@ -29,7 +31,7 @@ public sealed class EmployeeBulkUploadValidationController(IEmployeeBulkUploadVa
         if (!string.Equals(Path.GetExtension(file.FileName), ".xlsx", StringComparison.OrdinalIgnoreCase))
             return BadRequest(new ApiResponse { Message = "Upload an .xlsx workbook." });
         await using var stream = file.OpenReadStream();
-        var result = await validation.ValidateAsync(stream, cancellationToken);
+        var result = await validation.ValidateAsync(stream, mode, cancellationToken);
         return result.Succeeded ? Ok(result.Value) : result.ToErrorResult();
     }
 }

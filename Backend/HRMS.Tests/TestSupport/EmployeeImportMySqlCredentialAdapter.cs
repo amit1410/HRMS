@@ -6,8 +6,9 @@ namespace HRMS.Tests.TestSupport;
 
 /// <summary>
 /// Test-only credential boundary. MySql.Data has no mysql_config_editor login-path support.
-/// Provider connections therefore use a non-secret descriptor plus interactive passwords.
-/// The login path is reserved for the separate mysql CLI preflight command.
+/// Provider connections therefore use a non-secret descriptor plus passwords handed off by
+/// the local PowerShell wrapper through process-local environment variables. The login path
+/// is still reserved for the separate mysql CLI preflight command.
 /// </summary>
 internal static class EmployeeImportMySqlCredentialAdapter
 {
@@ -91,8 +92,28 @@ internal static class EmployeeImportMySqlCredentialAdapter
 
     private sealed class PromptSession : IDisposable
     {
-        private readonly SecureString adminPassword = Prompt("F1 administrator password: ");
-        private readonly SecureString applicationPassword = Prompt("F1 restricted application password: ");
+        private readonly SecureString adminPassword;
+        private readonly SecureString applicationPassword;
+
+        public PromptSession()
+        {
+            try
+            {
+                adminPassword = ReadHandoffOrPrompt(
+                    EmployeeImportMySqlAcceptanceEnvironment.AdminPasswordHandoff,
+                    "F1 administrator password: ");
+                applicationPassword = ReadHandoffOrPrompt(
+                    EmployeeImportMySqlAcceptanceEnvironment.ApplicationPasswordHandoff,
+                    "F1 restricted application password: ");
+            }
+            catch
+            {
+                if (adminPassword is not null) adminPassword.Dispose();
+                Environment.SetEnvironmentVariable(EmployeeImportMySqlAcceptanceEnvironment.AdminPasswordHandoff, null);
+                Environment.SetEnvironmentVariable(EmployeeImportMySqlAcceptanceEnvironment.ApplicationPasswordHandoff, null);
+                throw;
+            }
+        }
 
         public string AdministratorConnection(EmployeeImportMySqlAcceptanceConfiguration configuration, string database) =>
             AddPassword(configuration.ConnectionString ?? throw new InvalidOperationException("The administrator descriptor is missing."), adminPassword, database);
@@ -104,6 +125,24 @@ internal static class EmployeeImportMySqlCredentialAdapter
         {
             adminPassword.Dispose();
             applicationPassword.Dispose();
+            // The wrapper owns the handoff lifetime too, but clear the child process copy
+            // as soon as the provider boundary is closed.
+            Environment.SetEnvironmentVariable(EmployeeImportMySqlAcceptanceEnvironment.AdminPasswordHandoff, null);
+            Environment.SetEnvironmentVariable(EmployeeImportMySqlAcceptanceEnvironment.ApplicationPasswordHandoff, null);
+        }
+
+        private static SecureString ReadHandoffOrPrompt(string variable, string label)
+        {
+            var value = Environment.GetEnvironmentVariable(variable);
+            if (!string.IsNullOrEmpty(value))
+            {
+                var secret = new SecureString();
+                foreach (var character in value) secret.AppendChar(character);
+                secret.MakeReadOnly();
+                return secret;
+            }
+
+            return Prompt(label);
         }
 
         private static string AddPassword(string template, SecureString secret, string database)
@@ -124,7 +163,8 @@ internal static class EmployeeImportMySqlCredentialAdapter
 
         private static SecureString Prompt(string label)
         {
-            if (Console.IsInputRedirected) throw new InvalidOperationException("F1 credential prompting requires an interactive local console; redirected input is refused.");
+            if (Console.IsInputRedirected)
+                throw new InvalidOperationException("F1 credential handoff is missing; interactive prompting requires an interactive local console and redirected input is refused.");
             Console.Error.Write(label);
             var secret = new SecureString();
             while (true)

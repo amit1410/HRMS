@@ -22,24 +22,44 @@ public sealed class EmployeeBulkUploadValidationService(
     IValidator<EmployeeContactRequest> contactValidator,
     IValidator<EmploymentChangeRequest> employmentValidator,
     EmployeeBulkUploadOptions? uploadOptions = null,
-    IHostEnvironment? hostEnvironment = null) : IEmployeeBulkUploadValidationService
+    IHostEnvironment? hostEnvironment = null,
+    IEmployeeBulkChildImportService? childImport = null,
+    EmployeeBulkUpdateService? update = null) : IEmployeeBulkUploadValidationService
 {
     private readonly int _maximumEmployeeRows = uploadOptions?.MaximumEmployeeRows ?? EmployeeBulkUploadOptions.MaximumAllowedEmployeeRows;
     private static readonly string[] Headers = [
         "Salutation", "First Name *", "Middle Name", "Last Name *", "Date of Birth", "Gender", "Blood Group", "Marital Status", "Birth Country Code", "Birth State Code", "Birth City Code", "Religion", "Caste", "Citizenship", "ESIC Applicable", "ESIC Number", "PF Number", "Mediclaim Number", "UAN Number", "Gratuity", "Pension", "Aadhaar Number *", "PAN *", "Date of Joining *", "Job Status *", "Official Email", "Personal Email", "Alternate Email", "Official Phone", "Personal Phone", "Emergency Number", "Same As Current Address", "Manual Employee Code", "Employment Effective From *", "Holding Company Code", "LOB Code", "Organization Code", "Department Code *", "Sub Department Code", "Section Code", "Sub Section Code", "Function Code", "Sub Function Code", "Grade Code", "Designation Code *", "Employee Type Code", "Country Location Code", "Work Location Code", "Cost Center Code", "Manager Employee Code", "Position Change Reason Code", "Employment Change Reason *", "Change Reason Description", "Business Role", "Grade Level", "Career Group", "Employment Type *", "Employment Status"];
-    public async Task<Result<EmployeeBulkUploadPreviewDto>> ValidateAsync(Stream input, CancellationToken cancellationToken = default)
+    public Task<Result<EmployeeBulkUploadPreviewDto>> ValidateAsync(Stream input, CancellationToken cancellationToken = default) =>
+        ValidateAsync(input, EmployeeImportMode.CreateOnly, cancellationToken);
+
+    public async Task<Result<EmployeeBulkUploadPreviewDto>> ValidateAsync(Stream input, EmployeeImportMode mode, CancellationToken cancellationToken = default)
     {
-        var validated = await ValidateCoreAsync(input, includeValidRowsInPreview: true, cancellationToken);
+        if (mode == EmployeeImportMode.UpdateOnly && update?.CanRequestUpdate != true)
+            return Result<EmployeeBulkUploadPreviewDto>.Forbidden("Employee Import, Edit and Sensitive Edit permissions are required.");
+        if (mode == EmployeeImportMode.Upsert && update?.CanRequestUpsert != true)
+            return Result<EmployeeBulkUploadPreviewDto>.Forbidden("Employee Import, Create, Edit and Sensitive Edit permissions are required.");
+        var validated = await ValidateCoreAsync(input, mode, includeValidRowsInPreview: true, cancellationToken);
         return validated.Succeeded
             ? Result<EmployeeBulkUploadPreviewDto>.Success(validated.Value!.Preview, validated.Message)
             : Result<EmployeeBulkUploadPreviewDto>.Failure(validated.Status, validated.Message, validated.Errors);
     }
 
     public async Task<Result<EmployeeBulkUploadValidationResult>> ValidateForExecutionAsync(Stream input, CancellationToken cancellationToken = default)
-        => await ValidateCoreAsync(input, includeValidRowsInPreview: false, cancellationToken);
+        => await ValidateForExecutionAsync(input, EmployeeImportMode.CreateOnly, cancellationToken);
 
-    private async Task<Result<EmployeeBulkUploadValidationResult>> ValidateCoreAsync(Stream input, bool includeValidRowsInPreview, CancellationToken cancellationToken)
+    public Task<Result<EmployeeBulkUploadValidationResult>> ValidateForExecutionAsync(Stream input, EmployeeImportMode mode, CancellationToken cancellationToken = default) =>
+        ValidateCoreAsync(input, mode, includeValidRowsInPreview: false, cancellationToken);
+
+    public Task<Result<EmployeeBulkUploadValidationResult>> RevalidateUpsertAsync(Stream input,
+        IReadOnlyDictionary<int, Guid> expectedTargets, CancellationToken cancellationToken = default) =>
+        ValidateCoreAsync(input, EmployeeImportMode.Upsert, includeValidRowsInPreview: false, cancellationToken, expectedTargets);
+
+    private async Task<Result<EmployeeBulkUploadValidationResult>> ValidateCoreAsync(Stream input, EmployeeImportMode mode, bool includeValidRowsInPreview,
+        CancellationToken cancellationToken, IReadOnlyDictionary<int, Guid>? expectedTargets = null)
     {
+        if (!Enum.IsDefined(mode) || mode != EmployeeImportMode.CreateOnly && update is null ||
+            mode == EmployeeImportMode.Upsert && childImport is null)
+            return Result<EmployeeBulkUploadValidationResult>.Invalid("importMode", "The import mode is disabled.");
         if (tenant.TenantId is not Guid tenantId || tenantId == Guid.Empty) return Result<EmployeeBulkUploadValidationResult>.Unauthorized("No authenticated tenant.");
         if (!input.CanRead) return InvalidWorkbook("workbook", "Workbook stream is not readable.", "workbook.open", "workbook.unreadable");
         MemoryStream? buffered = null;
@@ -94,6 +114,13 @@ public sealed class EmployeeBulkUploadValidationService(
             if (!workbook.Worksheets.TryGetWorksheet("Employees", out var sheet)) return InvalidWorkbook("Employees", "The Employees worksheet is required.", "workbook.structure", "workbook.worksheet_missing");
             diagnosticStage = "workbook.structure.header_read";
             diagnosticOperation = "excel_parser.read_header_cells";
+            var version = EmployeeBulkAddressLayout.Version(workbook);
+            if (version is not ("" or "3" or "4"))
+                return InvalidWorkbook("Instructions", "This template version is unsupported. Download a current workbook.", "workbook.structure", "workbook.version_unsupported");
+            if (EmployeeBulkAddressLayout.HasRows(workbook, EmployeeBulkAddressLayout.LegacySheet) &&
+                EmployeeBulkAddressLayout.Sheets.Any(item => EmployeeBulkAddressLayout.HasRows(workbook, item.Name)))
+                return InvalidWorkbook("EmployeeAddresses", "Use either EmployeeAddresses or the separate Current Address and Permanent Address sheets.", "workbook.child_sheet", "address.layout_conflict");
+            var requiredCreateHeaders = version == "4" ? Headers.Except(EmployeeBulkAddressLayout.LegacyEmployeeHeaders).ToArray() : Headers;
             var headerRow = sheet.Row(1);
             var lastColumn = headerRow.LastCellUsed()?.Address.ColumnNumber ?? 0;
             if (lastColumn == 0) return InvalidWorkbook("Employees", "The Employees worksheet has no headers.", "workbook.structure", "workbook.headers_missing");
@@ -103,12 +130,14 @@ public sealed class EmployeeBulkUploadValidationService(
             {
                 diagnosticOperation = "excel_parser.read_header_cell";
                 if (headerRow.Cell(c).HasFormula) Add(issuesByRow, 1, "Employees", "Column " + c, c, "cell.formula", "Formula cells are not accepted.", "Replace the formula with a plain header value.");
-                var name = headerRow.Cell(c).GetString().Trim();
+                var name = EmployeeBulkAddressLayout.EmployeeHeader(headerRow.Cell(c).GetString().Trim());
                 if (string.IsNullOrEmpty(name)) { Add(issuesByRow, 1, "Employees", $"Column {c}", c, "header.empty", "A column header is blank.", "Remove blank columns or provide the template header."); continue; }
                 if (!columns.TryAdd(name, c)) Add(issuesByRow, 1, name, name, c, "header.duplicate", "A column header is duplicated.", "Keep exactly one copy of each template header.");
-                else if (!Headers.Contains(name, StringComparer.OrdinalIgnoreCase)) Add(issuesByRow, 1, name, name, c, "header.unknown", "This column is not supported by the employee template.", "Use the current Employee Bulk Upload template.");
+                else if (!Headers.Contains(name, StringComparer.OrdinalIgnoreCase) &&
+                    !EmployeeBulkUpdateService.SupplementalFields.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    Add(issuesByRow, 1, name, name, c, "header.unknown", "This column is not supported by the employee template.", "Use the current Employee Bulk Upload template.");
             }
-            foreach (var required in Headers)
+            foreach (var required in mode == EmployeeImportMode.CreateOnly ? requiredCreateHeaders : ["Manual Employee Code"])
                 if (!columns.ContainsKey(required)) Add(issuesByRow, 1, required, required, 0, "header.missing", "A required template column is missing.", "Download a current template and retain its headers.");
             if (issuesByRow.ContainsKey(1)) return Result<EmployeeBulkUploadValidationResult>.Success(new(new(0, 0, 0, 0, [ToRow(1, issuesByRow[1])]), []));
 
@@ -116,10 +145,94 @@ public sealed class EmployeeBulkUploadValidationService(
             var count = Math.Max(0, lastRow - 1);
             if (count == 0) return InvalidWorkbook("Employees", "The workbook contains no employee rows.", "workbook.rows", "workbook.no_employee_rows");
             if (count > _maximumEmployeeRows) return InvalidWorkbook("Employees", $"The workbook exceeds the {_maximumEmployeeRows:N0} employee row limit.", "workbook.rows", "workbook.employee_row_limit");
+            var unsupportedChildSheet = FindPopulatedUnsupportedChildSheet(workbook, update is not null);
+            if (unsupportedChildSheet is not null)
+                return InvalidWorkbook(unsupportedChildSheet, $"The {unsupportedChildSheet} sheet contains data, but this import worker does not support that child sheet yet.", "workbook.child_sheet", "workbook.child_sheet_not_supported");
+            var rowNumbers = Enumerable.Range(2, count).ToArray();
+            if (mode == EmployeeImportMode.UpdateOnly)
+                return Result<EmployeeBulkUploadValidationResult>.Success(
+                    await update!.PlanAsync(workbook, sheet, columns, rowNumbers, tenantId, includeValidRowsInPreview, cancellationToken),
+                    "Workbook validation completed.");
+            if (childImport is null && FindPopulatedSupportedChildSheet(workbook) is { } supportedChildSheet)
+                return InvalidWorkbook(supportedChildSheet, $"The {supportedChildSheet} sheet is not supported by this validation service instance.", "workbook.child_sheet", "workbook.child_sheet_not_supported");
+
+            var createRows = rowNumbers;
+            EmployeeBulkUploadValidationResult? updatePlan = null;
+            HashSet<string>? updateCodes = null;
+            var employeeRowsByCode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var employeeRow in rowNumbers)
+            {
+                var codeCell = sheet.Cell(employeeRow, columns["Manual Employee Code"]);
+                if (mode == EmployeeImportMode.Upsert && (codeCell.HasFormula || codeCell.DataType != XLDataType.Text ||
+                    codeCell.GetString().Trim() is "" or "#CLEAR"))
+                {
+                    Add(issuesByRow, employeeRow, "EmployeeCode", "Manual Employee Code", columns["Manual Employee Code"], "employee_code.required",
+                        "Upsert requires an explicit employee code stored as text.", "Use an existing or a unique new manual employee code.");
+                    continue;
+                }
+                if (codeCell.HasFormula) continue;
+                var employeeCode = codeCell.GetString().Trim();
+                if (employeeCode.Length == 0) continue;
+                if (!employeeRowsByCode.TryAdd(employeeCode, employeeRow))
+                {
+                    Add(issuesByRow, employeeRow, "EmployeeCode", "Manual Employee Code", columns["Manual Employee Code"], "employee_code.duplicate", "The employee code is duplicated in this workbook.", "Use a unique employee code.");
+                    if (mode == EmployeeImportMode.Upsert && !issuesByRow.ContainsKey(employeeRowsByCode[employeeCode]))
+                        Add(issuesByRow, employeeRowsByCode[employeeCode], "EmployeeCode", "Manual Employee Code", columns["Manual Employee Code"], "employee_code.duplicate", "The employee code is duplicated in this workbook.", "Use a unique employee code.");
+                }
+            }
+            if (mode == EmployeeImportMode.Upsert)
+            {
+                if (issuesByRow.Count > 0)
+                    return Result<EmployeeBulkUploadValidationResult>.Success(new(
+                        new(count, 0, issuesByRow.Count, 0, issuesByRow.Select(x => ToRow(x.Key, x.Value)).ToArray()), []));
+
+                var updateRowNumbers = expectedTargets is null
+                    ? await FindExistingRowsAsync(employeeRowsByCode, tenantId, cancellationToken)
+                    : expectedTargets.Keys.ToHashSet();
+                createRows = rowNumbers.Where(row => !updateRowNumbers.Contains(row)).ToArray();
+                updateCodes = employeeRowsByCode.Where(x => updateRowNumbers.Contains(x.Value)).Select(x => x.Key)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (updateCodes.Count > 0)
+                {
+                    var createCodes = employeeRowsByCode.Keys.Where(code => !updateCodes.Contains(code)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    updatePlan = await update!.PlanAsync(workbook, sheet, columns, rowNumbers.Where(updateRowNumbers.Contains), tenantId,
+                        includeValidRowsInPreview, cancellationToken, createCodes, expectedTargets);
+                    if (updatePlan.Preview.TotalRows == 0 || createRows.Length == 0)
+                        return Result<EmployeeBulkUploadValidationResult>.Success(updatePlan, "Workbook validation completed.");
+                    foreach (var code in updateCodes) employeeRowsByCode.Remove(code);
+                }
+                foreach (var required in requiredCreateHeaders)
+                    if (!columns.ContainsKey(required))
+                        Add(issuesByRow, 1, required, required, 0, "header.missing", "A template column required for create rows is missing.", "Download a current template and retain its headers.");
+                if (issuesByRow.TryGetValue(1, out var headerIssues))
+                    return Result<EmployeeBulkUploadValidationResult>.Success(new(new(0, 0, 0, 0, [ToRow(1, headerIssues)]), []));
+            }
+            var defaultEmploymentType = version == "4" && !columns.ContainsKey("Employment Type *");
+            if (version == "4")
+            {
+                var missingColumn = lastColumn;
+                foreach (var header in Headers.Where(header => !columns.ContainsKey(header)))
+                    columns.Add(header, ++missingColumn);
+            }
+            EmployeeBulkChildImportData? childData = null;
+            if (childImport is not null)
+            {
+                var childResult = await childImport.ParseCreateOnlyAsync(workbook, employeeRowsByCode, cancellationToken, updateCodes);
+                childData = childResult.Data;
+                foreach (var issue in childResult.Issues)
+                {
+                    var targetRow = issue.EmployeeCode.Length > 0 && employeeRowsByCode.TryGetValue(issue.EmployeeCode, out var employeeRow)
+                        ? employeeRow : 1;
+                    Add(issuesByRow, targetRow, $"{issue.SheetName}.{issue.FieldName}", $"{issue.SheetName}!{issue.FieldName}", issue.ColumnNumber, issue.ErrorCode,
+                        $"Sheet {issue.SheetName}, row {issue.ExcelRowNumber}: {issue.Message}", issue.Guidance);
+                }
+            }
+            if (issuesByRow.ContainsKey(1))
+                return Result<EmployeeBulkUploadValidationResult>.Success(new(new(0, 0, 0, 0, [ToRow(1, issuesByRow[1])]), [], childData), "Workbook validation completed with structural errors.");
 
             diagnosticStage = "workbook.row_validation";
             diagnosticOperation = "excel_parser.enumerate_rows";
-            for (var r = 2; r <= lastRow; r++)
+            foreach (var r in createRows)
             {
                 diagnosticRow = r;
                 diagnosticOperation = "excel_parser.read_row_cells";
@@ -128,25 +241,42 @@ public sealed class EmployeeBulkUploadValidationService(
                 {
                     var header = HeaderAt(columns, cell.Address.ColumnNumber);
                     if (cell.HasFormula) Add(issuesByRow, r, header, header, cell.Address.ColumnNumber, "cell.formula", "Formula cells are not accepted.", "Replace the formula with a plain value.");
-                    if (cell.DataType == XLDataType.Number && header is not "Date of Birth" and not "Date of Joining *" and not "Employment Effective From *")
+                    else if (update is null && EmployeeBulkUpdateService.SupplementalFields.Contains(header, StringComparer.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(cell.GetString()))
+                        Add(issuesByRow, r, header, header, cell.Address.ColumnNumber, "field.unsupported", "This field is unavailable in this import instance.", "Leave this field blank.");
+                    else if (cell.DataType == XLDataType.Text && cell.GetString().Trim() == "#CLEAR")
+                        Add(issuesByRow, r, header, header, cell.Address.ColumnNumber, "field.clear_unsupported", "#CLEAR is only supported when updating an existing employee.", "Leave optional create fields blank.");
+                    if (cell.DataType == XLDataType.Number && header is not "Date of Birth" and not "Date of Joining *" and not "Employment Effective From *"
+                        and not "Notice Period" and not "Confirmation Date" and not "Notice Start Date" and not "Notice End Date")
                         Add(issuesByRow, r, header, header, cell.Address.ColumnNumber, "cell.type", "This field must be stored as text.", "Format the cell as Text and enter the value again.");
                     if (cell.DataType is XLDataType.Error or XLDataType.TimeSpan ||
                         cell.DataType == XLDataType.Boolean && header is not "ESIC Applicable" and not "Gratuity" and not "Pension" and not "Same As Current Address")
                         Add(issuesByRow, r, header, header, cell.Address.ColumnNumber, "cell.type", "This cell type is not supported for the selected field.", "Enter a plain text value or a date in the supported format.");
                 }
-                ValidateRow(sheet, r, columns, issuesByRow);
+                ValidateRow(sheet, r, columns, issuesByRow, defaultEmploymentType);
             }
             diagnosticStage = "master_data.references";
             diagnosticOperation = "tenant_master_data.lookup";
             diagnosticRow = null;
-            var validatedRows = await ValidateReferencesAsync(sheet, lastRow, columns, issuesByRow, tenantId, cancellationToken);
+            var validatedRows = await ValidateReferencesAsync(sheet, createRows, columns, issuesByRow, tenantId, cancellationToken);
+            if (update is not null)
+                validatedRows = await update.PlanCreateSupplementsAsync(workbook, sheet, columns, createRows, issuesByRow,
+                    validatedRows, tenantId, updateCodes, cancellationToken);
+            if (issuesByRow.TryGetValue(1, out var supplementalIssues))
+                return Result<EmployeeBulkUploadValidationResult>.Success(new(new(0, 0, 0, 0, [ToRow(1, supplementalIssues)]), [], childData));
             var invalid = issuesByRow.Keys.Count(row => row > 1);
             IEnumerable<int> previewRowNumbers = includeValidRowsInPreview
-                ? Enumerable.Range(2, count)
+                ? createRows
                 : issuesByRow.Keys.Where(row => row > 1);
             var rows = previewRowNumbers
-                .Select(r => ToRow(r, issuesByRow.GetValueOrDefault(r) ?? [])).ToList();
-            return Result<EmployeeBulkUploadValidationResult>.Success(new(new(count, count - invalid, invalid, 0, rows), validatedRows), "Workbook validation completed.");
+                .Select(r => mode == EmployeeImportMode.Upsert && !issuesByRow.ContainsKey(r) ? new(r, "Create", []) :
+                    ToRow(r, issuesByRow.GetValueOrDefault(r) ?? []));
+            var patchPreview = updatePlan?.Preview;
+            var creates = createRows.Length - invalid;
+            var preview = new EmployeeBulkUploadPreviewDto(count, creates + (patchPreview?.ValidRows ?? 0),
+                invalid + (patchPreview?.InvalidRows ?? 0), 0, rows.Concat(patchPreview?.Rows ?? []).OrderBy(x => x.RowNumber).ToList(),
+                creates, patchPreview?.UpdateRows ?? 0, patchPreview?.UnchangedRows ?? 0);
+            return Result<EmployeeBulkUploadValidationResult>.Success(new(preview, validatedRows, childData, updatePlan?.UpdateRows), "Workbook validation completed.");
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception)
@@ -163,6 +293,20 @@ public sealed class EmployeeBulkUploadValidationService(
         {
             buffered?.Dispose();
         }
+    }
+
+    private async Task<HashSet<int>> FindExistingRowsAsync(IReadOnlyDictionary<string, int> workbookRows, Guid tenantId, CancellationToken ct)
+    {
+        var matches = new HashSet<int>();
+        foreach (var keys in workbookRows.Keys.Select(code => code.ToUpperInvariant()).Chunk(400))
+        {
+            var codes = await db.Employees.AsNoTracking()
+                .Where(employee => employee.TenantId == tenantId && employee.EmployeeCode != null && keys.Contains(employee.EmployeeCode.ToUpper()))
+                .Select(employee => employee.EmployeeCode!).ToListAsync(ct);
+            foreach (var code in codes)
+                if (workbookRows.TryGetValue(code, out var row)) matches.Add(row);
+        }
+        return matches;
     }
 
     private static string? InspectPackage(Stream stream)
@@ -183,11 +327,36 @@ public sealed class EmployeeBulkUploadValidationService(
         catch (InvalidDataException) { return "File is not a valid XLSX workbook."; }
     }
 
-    private void ValidateRow(IXLWorksheet sheet, int row, Dictionary<string, int> c, SortedDictionary<int, List<EmployeeBulkUploadIssue>> issues)
+    private static string? FindPopulatedUnsupportedChildSheet(XLWorkbook workbook, bool supportsAdditionalChildren)
+    {
+        string[] unsupported = supportsAdditionalChildren ? ["EmployeeJobStatusHistory", "EmployeeDocuments"] :
+            ["EmployeePreviousEmployment", "EmployeeSupervisors", "EmployeeEducation", "EmployeeJobStatusHistory", "EmployeeDocuments"];
+        foreach (var sheetName in unsupported)
+        {
+            if (!workbook.Worksheets.TryGetWorksheet(sheetName, out var sheet)) continue;
+            var lastRow = sheet.LastRowUsed(XLCellsUsedOptions.Contents)?.RowNumber() ?? 1;
+            if (lastRow > 1) return sheetName;
+        }
+        return null;
+    }
+
+    private static string? FindPopulatedSupportedChildSheet(XLWorkbook workbook)
+    {
+        foreach (var sheetName in new[] { "EmployeeAddresses", "Current Address", "Permanent Address", "EmployeeFamily", "EmployeeBankDetails" })
+        {
+            if (!workbook.Worksheets.TryGetWorksheet(sheetName, out var sheet)) continue;
+            if ((sheet.LastRowUsed(XLCellsUsedOptions.Contents)?.RowNumber() ?? 1) > 1) return sheetName;
+        }
+        return null;
+    }
+
+    private void ValidateRow(IXLWorksheet sheet, int row, Dictionary<string, int> c, SortedDictionary<int, List<EmployeeBulkUploadIssue>> issues,
+        bool defaultEmploymentType)
     {
         string V(string h) => sheet.Cell(row, c[h]).GetString().Trim();
         void Required(string h) { if (string.IsNullOrWhiteSpace(V(h))) Add(issues, row, h, h, c[h], "field.required", "A required value is missing.", "Enter a value in this cell."); }
-        Required("First Name *"); Required("Last Name *"); Required("Aadhaar Number *"); Required("PAN *"); Required("Date of Joining *"); Required("Job Status *"); Required("Employment Effective From *"); Required("Department Code *"); Required("Designation Code *"); Required("Employment Change Reason *"); Required("Employment Type *");
+        Required("First Name *"); Required("Last Name *"); Required("Aadhaar Number *"); Required("PAN *"); Required("Date of Joining *"); Required("Job Status *"); Required("Employment Effective From *"); Required("Department Code *"); Required("Designation Code *"); Required("Employment Change Reason *");
+        if (!defaultEmploymentType) Required("Employment Type *");
         foreach (var h in new[] { "Date of Birth", "Date of Joining *", "Employment Effective From *" })
             if (V(h).Length > 0 && !TryDate(sheet.Cell(row, c[h]), out _)) Add(issues, row, h, h, c[h], "cell.date", "The date value is invalid or stored as an unsupported cell type.", "Enter an Excel date or an ISO date such as 2026-04-01.");
         foreach (var h in new[] { "Aadhaar Number *", "PAN *", "ESIC Number", "PF Number", "UAN Number" })
@@ -217,7 +386,7 @@ public sealed class EmployeeBulkUploadValidationService(
             if (personal.DateOfJoining != effective) Add(issues, row, "EffectiveFrom", "Employment Effective From *", c["Employment Effective From *"], "employment.date_mismatch", "Employment effective date must match the date of joining.", "Use the same date in both columns.");
         }
         if (!Enum.TryParse<EmploymentChangeReason>(V("Employment Change Reason *"), true, out var reason) || reason != EmploymentChangeReason.NewJoining) Add(issues, row, "ChangeReason", "Employment Change Reason *", c["Employment Change Reason *"], "employment.reason", "Initial onboarding must use NewJoining.", "Enter NewJoining.");
-        if (!Enum.TryParse<EmploymentType>(V("Employment Type *"), true, out var employmentType) || employmentType == EmploymentType.Unspecified) Add(issues, row, "EmploymentType", "Employment Type *", c["Employment Type *"], "employment.type", "Employment type is invalid.", "Choose a supported employment type.");
+        if (!defaultEmploymentType && (!Enum.TryParse<EmploymentType>(V("Employment Type *"), true, out var employmentType) || employmentType == EmploymentType.Unspecified)) Add(issues, row, "EmploymentType", "Employment Type *", c["Employment Type *"], "employment.type", "Employment type is invalid.", "Choose a supported employment type.");
         ValidateEnum<Gender>("Gender"); ValidateEnum<BloodGroup>("Blood Group"); ValidateEnum<MaritalStatus>("Marital Status");
 
         void ValidateEnum<T>(string header) where T : struct, Enum
@@ -233,7 +402,7 @@ public sealed class EmployeeBulkUploadValidationService(
         }
     }
 
-    private async Task<IReadOnlyList<ValidatedEmployeeOnboardingRow>> ValidateReferencesAsync(IXLWorksheet sheet, int lastRow, Dictionary<string, int> c, SortedDictionary<int, List<EmployeeBulkUploadIssue>> issues, Guid tenantId, CancellationToken ct)
+    private async Task<IReadOnlyList<ValidatedEmployeeOnboardingRow>> ValidateReferencesAsync(IXLWorksheet sheet, IReadOnlyList<int> rowNumbers, Dictionary<string, int> c, SortedDictionary<int, List<EmployeeBulkUploadIssue>> issues, Guid tenantId, CancellationToken ct)
     {
         var departments = await db.Departments.IgnoreQueryFilters().AsNoTracking().Where(x => x.TenantId == tenantId && x.IsActive).Select(x => new { x.Id, x.Code }).ToListAsync(ct);
         var designations = await db.Designations.IgnoreQueryFilters().AsNoTracking().Where(x => x.TenantId == tenantId && x.IsActive).Select(x => new { x.Id, x.Code }).ToListAsync(ct);
@@ -267,7 +436,7 @@ public sealed class EmployeeBulkUploadValidationService(
         var reservedEmployeeCodes = new HashSet<string>(existingCodes, StringComparer.OrdinalIgnoreCase);
         var nextSimpleCodeByVersion = new Dictionary<Guid, long>();
         var newCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (var r = 2; r <= lastRow; r++)
+        foreach (var r in rowNumbers)
         {
             string val(string h) => sheet.Cell(r, c[h]).GetString().Trim();
             void Check(string header, IEnumerable<string> allowed)
@@ -316,7 +485,7 @@ public sealed class EmployeeBulkUploadValidationService(
                 GradeId = gradeRef?.Id, DesignationId = designation?.Id, EmployeeTypeId = employeeTypeRef?.Id, CountryLocationId = countryRefLocation?.Id,
                 WorkLocationId = workLocationRef?.Id, CostCenterId = costCenterRef?.Id, PositionChangeReasonId = positionReasonRef?.Id,
                 ChangeReason = ParseEnum(val("Employment Change Reason *"), EmploymentChangeReason.Unspecified),
-                EmploymentType = ParseEnum(val("Employment Type *"), EmploymentType.Unspecified), EmploymentStatus = ParseEnum(val("Employment Status"), EmployeeStatus.Active),
+                EmploymentType = ParseEnum(val("Employment Type *"), EmploymentType.FullTime), EmploymentStatus = ParseEnum(val("Employment Status"), EmployeeStatus.Active),
                 EmployeeCode = val("Manual Employee Code"), ChangeReasonDescription = val("Change Reason Description"), BusinessRole = val("Business Role"), GradeLevel = val("Grade Level"), CareerGroup = val("Career Group")
             };
             if (val("Work Location Code").Length > 0 && val("Country Location Code").Length == 0)
@@ -409,9 +578,9 @@ public sealed class EmployeeBulkUploadValidationService(
                 Add(issues, r, "EmployeeCode", "Date of Joining *", c["Date of Joining *"], "employee_code.configuration", "Employee-code generation method is unsupported.", "Ask an administrator to correct employee-code configuration.");
 
         }
-        var sameFile = Enumerable.Range(2, lastRow - 1).Select(r => sheet.Cell(r, c["Manual Employee Code"]).GetString().Trim()).Where(x => x.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var sameFile = rowNumbers.Select(r => sheet.Cell(r, c["Manual Employee Code"]).GetString().Trim()).Where(x => x.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var managerEmploymentCache = new Dictionary<(Guid EmployeeId, DateOnly EffectiveDate), bool>();
-        foreach (var r in Enumerable.Range(2, lastRow - 1))
+        foreach (var r in rowNumbers)
         {
             var manager = sheet.Cell(r, c["Manager Employee Code"]).GetString().Trim();
             if (manager.Length == 0) continue;
@@ -445,7 +614,7 @@ public sealed class EmployeeBulkUploadValidationService(
             .Where(x => !string.IsNullOrEmpty(x)).Select(x => x!)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var seenAadhaar = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var seenPan = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var seenEmail = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var r in Enumerable.Range(2, lastRow - 1))
+        foreach (var r in rowNumbers)
         {
             var aadhaar = sheet.Cell(r, c["Aadhaar Number *"]).GetString().Trim(); var pan = sheet.Cell(r, c["PAN *"]).GetString().Trim();
             if (aadhaar.Length > 0 && (existingAadhaar.Contains(aadhaar) || !seenAadhaar.Add(aadhaar))) Add(issues, r, "AadhaarNumber", "Aadhaar Number *", c["Aadhaar Number *"], "employee.duplicate", "This identifier is already used by an existing employee or another file row.", "Verify the employee record; the identifier is not shown in preview.");
@@ -460,7 +629,7 @@ public sealed class EmployeeBulkUploadValidationService(
         }
 
         var canonicalRows = new List<ValidatedEmployeeOnboardingRow>();
-        foreach (var r in Enumerable.Range(2, lastRow - 1))
+        foreach (var r in rowNumbers)
         {
             if (issues.ContainsKey(r)) continue;
             string val(string h) => sheet.Cell(r, c[h]).GetString().Trim();
@@ -509,7 +678,7 @@ public sealed class EmployeeBulkUploadValidationService(
                 ManagerId = tenantEmployeesByCode.TryGetValue(val("Manager Employee Code"), out var manager) ? manager.Id : null,
                 ChangeReason = enumValue("Employment Change Reason *", EmploymentChangeReason.Unspecified), ChangeReasonDescription = NullIfEmpty(val("Change Reason Description")),
                 BusinessRole = NullIfEmpty(val("Business Role")), GradeLevel = NullIfEmpty(val("Grade Level")), CareerGroup = NullIfEmpty(val("Career Group")),
-                EmploymentType = enumValue("Employment Type *", EmploymentType.Unspecified), EmploymentStatus = enumValue("Employment Status", EmployeeStatus.Active)
+                EmploymentType = enumValue("Employment Type *", EmploymentType.FullTime), EmploymentStatus = enumValue("Employment Status", EmployeeStatus.Active)
             };
             canonicalRows.Add(new(r, new EmployeeOnboardingRequest { PersonalDetails = personal, Contact = contact, InitialEmployment = initial }));
         }

@@ -20,6 +20,62 @@ public sealed class EmployeeBulkUploadTemplateTests
     private static readonly Guid Tenant = SeedData.TenantIds.Demo01;
 
     [Fact]
+    public async Task Workbook_business_columns_follow_the_current_employee_forms()
+    {
+        using var harness = await OrganizationTestHarness.CreateAsync();
+        using var workbook = Open(await GenerateAsync(harness));
+        var employees = Headers(workbook.Worksheet("Employees"));
+        var personal = FrontendLabels("PersonalDetailsForm");
+        var contact = FrontendLabels("ContactDetailsForm");
+        var address = FrontendLabels("AddressDetailsForm");
+        var employment = FrontendLabels("EmploymentSectionForm");
+        var addressBody = address.Where(label => label != "Permanent Address same as Current Address");
+        foreach (var name in new[] { "Current Address", "Permanent Address" })
+            Assert.Equal(addressBody, Headers(workbook.Worksheet(name)).Skip(2));
+
+        var mapped = personal.Concat(contact).Concat(employment).Concat(address.Except(addressBody))
+            .Select(label => label.ToLowerInvariant() switch
+            {
+                "employee code" => "Manual Employee Code",
+                "effective date" => "Employment Effective From",
+                "change type" => "Employment Change Reason",
+                "change reason (optional)" => "Position Change Reason Code",
+                "organisation" => "Organization Code",
+                "line of business" => "LOB Code",
+                "sub-department" => "Sub Department Code",
+                "sub-section" => "Sub Section Code",
+                "sub-function" => "Sub Function Code",
+                "location" => "Country Location Code",
+                "birth country" or "birth state" or "birth city" or "holding company" or "department" or
+                    "section" or "function" or "grade" or "designation" or "employee type" or "work location" => label + " Code",
+                "gratuity applicable" => "Gratuity",
+                "pension applicable" => "Pension",
+                _ => label
+            }).Append("Manager Employee Code");
+        Assert.Equal(mapped.Order(StringComparer.OrdinalIgnoreCase), employees.Select(RemoveRequired).Order(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+
+        AssertModeledChild("EmployeeFamily", "FamilyDetailsForm", ["Is Nominee", "Is Dependent"]);
+        AssertModeledChild("EmployeeBankDetails", "BankDetailsForm", [], label => label == "Bank" ? "Bank Code" : label);
+        AssertModeledChild("EmployeePreviousEmployment", "PreviousEmploymentForm", []);
+
+        void AssertModeledChild(string sheet, string component, string[] checkboxes, Func<string, string>? map = null)
+        {
+            var ui = FrontendLabels(component).Concat(checkboxes).Select(map ?? (label => label));
+            var excel = Headers(workbook.Worksheet(sheet)).Skip(2).Where(label => label != "Clear Optional Fields").Select(RemoveRequired);
+            Assert.Equal(ui.Order(StringComparer.OrdinalIgnoreCase), excel.Order(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+        }
+
+        static string RemoveRequired(string label) => label.TrimEnd('*', ' ');
+        static string[] FrontendLabels(string component, [System.Runtime.CompilerServices.CallerFilePath] string testPath = "")
+        {
+            var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(testPath)))!;
+            var source = File.ReadAllText(Path.Combine(root, "Frontend", "HRMS.Web", "src", "pages", "employees", component + ".tsx"));
+            return Regex.Matches(source, "<(?:TextField|SelectField|SearchableSelect|CheckboxField)\\b[^>]*?\\blabel=\"([^\"]+)\"")
+                .Select(match => match.Groups[1].Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+    }
+
+    [Fact]
     public async Task Workbook_has_required_sheets_columns_comments_formats_and_valid_xlsx_content()
     {
         using var harness = await OrganizationTestHarness.CreateAsync();
@@ -31,22 +87,64 @@ public sealed class EmployeeBulkUploadTemplateTests
         {
             "Instructions", "Employees", "Holding Companies", "Lines of Business", "Organizations", "Departments",
             "Sub Departments", "Sections", "Sub Sections", "Functions", "Sub Functions", "Grades", "Designations",
-            "Employee Types", "Work Locations", "Cost Centers", "Position Change Reasons", "Countries", "States", "Cities"
+            "Employee Types", "Work Locations", "Position Change Reasons", "Banks", "Countries", "States", "Cities",
+            "Current Address", "Permanent Address", "EmployeeFamily", "EmployeeBankDetails", "EmployeePreviousEmployment", "EmployeeSupervisors"
         };
         var workbookSheetNames = workbook.Worksheets.Select(x => x.Name).ToArray();
         Assert.All(requiredSheets, name => Assert.Contains(name, workbookSheetNames));
         Assert.Equal(XLWorksheetVisibility.Hidden, workbook.Worksheet("_Lists").Visibility);
+        var instructions = ColumnValues(workbook.Worksheet("Instructions"), 1);
+        Assert.Contains(instructions, line => line.Contains("Create or Update"));
+        Assert.Contains(instructions, line => line.Contains("#CLEAR"));
 
         var employees = workbook.Worksheet("Employees");
         Assert.Equal("First Name *", employees.Cell(1, HeaderColumn(employees, "First Name *")).GetString());
         Assert.NotNull(employees.Cell(1, HeaderColumn(employees, "First Name *")).GetComment());
         Assert.Contains("Department Code *", Headers(employees));
         Assert.Contains("Designation Code *", Headers(employees));
+        Assert.Equal("4", workbook.Worksheet("Instructions").Cell("B1").GetString());
+        Assert.DoesNotContain("Referred By Employee Code", Headers(employees));
+        Assert.DoesNotContain("Notice Period", Headers(employees));
+        Assert.DoesNotContain("Contract ID", Headers(employees));
+        Assert.Equal(1, Headers(employees).Count(x => x.Contains("Date of Joining", StringComparison.Ordinal)));
         Assert.DoesNotContain("Employee Code *", Headers(employees));
         Assert.Equal("yyyy-mm-dd", employees.Cell(2, HeaderColumn(employees, "Date of Joining *")).Style.DateFormat.Format);
         Assert.Equal("yyyy-mm-dd", employees.Cell(10001, HeaderColumn(employees, "Date of Joining *")).Style.DateFormat.Format);
         AssertFrozenHeader(bytes, "Employees");
         Assert.True(employees.AutoFilter.IsEnabled);
+        AssertValidationRangesAreNonEmpty(bytes);
+
+        Assert.DoesNotContain("EmployeeAddresses", workbookSheetNames);
+        Assert.DoesNotContain("EmployeeEducation", workbookSheetNames);
+        foreach (var name in new[] { "Current Address", "Permanent Address" })
+            Assert.Equal(["Employee Code", "Address Record ID", "Address Line 1", "Address Line 2", "Country", "State", "District", "City / Town", "Postal Code / Pincode"], Headers(workbook.Worksheet(name)));
+        Assert.Contains("Bank Code *", Headers(workbook.Worksheet("EmployeeBankDetails")));
+        Assert.Contains("Previous Employment ID", Headers(workbook.Worksheet("EmployeePreviousEmployment")));
+        Assert.Contains("Time Manager Code", Headers(workbook.Worksheet("EmployeeSupervisors")));
+        Assert.DoesNotContain("L1 Manager Code", Headers(workbook.Worksheet("EmployeeSupervisors")));
+        Assert.DoesNotContain("EmployeeJobStatusHistory", workbookSheetNames);
+        var bank = workbook.Worksheet("EmployeeBankDetails");
+        Assert.Equal("@", bank.Cell(2, HeaderColumn(bank, "Account Number *")).Style.NumberFormat.Format);
+    }
+
+    private static void AssertValidationRangesAreNonEmpty(byte[] bytes)
+    {
+        using var archive = new ZipArchive(new MemoryStream(bytes));
+        XNamespace spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        var validationCount = 0;
+        foreach (var entry in archive.Entries.Where(entry =>
+                     entry.FullName.StartsWith("xl/worksheets/sheet", StringComparison.Ordinal) &&
+                     entry.FullName.EndsWith(".xml", StringComparison.Ordinal)))
+        {
+            using var stream = entry.Open();
+            foreach (var rule in XDocument.Load(stream).Descendants(spreadsheet + "dataValidation"))
+            {
+                validationCount++;
+                Assert.False(string.IsNullOrWhiteSpace((string?)rule.Attribute("sqref")),
+                    $"Validation rule in {entry.FullName} has no target range.");
+            }
+        }
+        Assert.True(validationCount > 0);
     }
 
     [Fact]
@@ -95,6 +193,8 @@ public sealed class EmployeeBulkUploadTemplateTests
 
         AssertListValidation(employees, "Department Code *", "List_Departments");
         AssertListValidation(employees, "Gender", "List_Gender");
+        AssertListValidation(employees, "Job Status *", "List_JobStatus");
+        AssertListValidation(employees, "Citizenship Country", "List_Citizenship");
         AssertListValidation(employees, "LOB Code", "Map_Holding_Companies_Lines_of_Business");
         AssertListValidation(employees, "Sub Department Code", "Map_Departments_Sub_Departments");
         AssertListValidation(employees, "Section Code", "Map_Sub_Departments_Sections");
@@ -105,6 +205,15 @@ public sealed class EmployeeBulkUploadTemplateTests
 
         var organization = HeaderColumn(employees, "Organization Code");
         Assert.Contains("List_Organizations", employees.Cell(2, organization).GetDataValidation().Value);
+        AssertListValidation(workbook.Worksheet("EmployeeBankDetails"), "Bank Code *", "List_Banks");
+        AssertListValidation(workbook.Worksheet("EmployeeFamily"), "Gender", "List_Gender");
+        foreach (var name in new[] { "Current Address", "Permanent Address" })
+        {
+            var address = workbook.Worksheet(name);
+            AssertListValidation(address, "State", "Map_Countries_States");
+            AssertListValidation(address, "City / Town", "Map_States_Cities");
+            Assert.Contains("$E2&\"|\"&$F2", address.Cell(2, HeaderColumn(address, "City / Town")).GetDataValidation().Value);
+        }
     }
 
     [Fact]

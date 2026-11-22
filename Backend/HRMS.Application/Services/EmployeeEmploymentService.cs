@@ -572,10 +572,7 @@ public class EmployeeEmploymentService : IEmployeeEmploymentService
                 "effectiveFrom", "An employment record already exists for the effective date.");
         }
 
-        // A new transaction must not fall inside the period of a record that is already closed. A later date
-        // than the current open record is legitimate (it closes the open record and opens a new one — handled
-        // below), so the open record itself is deliberately not treated as an overlap here.
-        // Effective ranges are reconciled below around the requested date.
+        // A change can split a covering interval or correct an existing start date.
 
         // ── Close the current open record ──────────────────────────────────────
 
@@ -593,6 +590,17 @@ public class EmployeeEmploymentService : IEmployeeEmploymentService
             .OrderBy(e => e.EffectiveFrom)
             .ThenBy(e => e.RevisionNumber)
             .FirstOrDefault();
+
+        // Preserve the end of the interval being split or corrected, including any gap after it.
+        var replacedEnd = sameDayRecords.Count switch
+        {
+            0 => previousRecord?.EffectiveTo,
+            1 => sameDayRecords[0].EffectiveTo,
+            _ => null
+        };
+        var effectiveTo = nextRecord?.EffectiveFrom.AddDays(-1);
+        if (replacedEnd is { } end && end >= request.EffectiveFrom && (effectiveTo is null || end < effectiveTo))
+            effectiveTo = end;
 
         foreach (var revision in sameDayRecords)
         {
@@ -625,7 +633,7 @@ public class EmployeeEmploymentService : IEmployeeEmploymentService
             TenantId = tenantId,
             EmployeeId = employeeId,
             EffectiveFrom = request.EffectiveFrom,
-            EffectiveTo = nextRecord?.EffectiveFrom.AddDays(-1),
+            EffectiveTo = effectiveTo,
             RevisionNumber = sameDayRecords.Count == 0 ? 1 : sameDayRecords.Max(e => e.RevisionNumber) + 1,
             IsSuperseded = false,
 

@@ -48,6 +48,116 @@ internal static class EmployeeImportRecoveryAuditMigrationPlan
     public static readonly Guid TenantId = Guid.Parse("16313e68-2e72-4a6a-b689-79b271cec295");
 }
 
+internal static class EmployeeImportSchemaMigrationPlan
+{
+    public const string Name = "employee-import-schema-web1";
+    public const string Catalog = "hrms_catalog";
+    public const string TenantCode = "WEB1";
+    public const string ShardKey = "web1";
+    public const string Database = "hrms_web1";
+    public const string Provider = "MySql";
+    public static readonly Guid TenantId = Guid.Parse("16313e68-2e72-4a6a-b689-79b271cec295");
+
+    public static IReadOnlyList<string> OrderedMigrationIds { get; } = Array.AsReadOnly(new[]
+    {
+        "20261104173339_AddEmployeeImportRecoveryAudit",
+        "20261118120000_AddEmployeeImportMode",
+        "20261119120000_AddEmployeeImportPreparedTarget"
+    });
+}
+
+internal static class EmployeeImportSchemaDevelopmentMigrationPlan
+{
+    public const string Name = "employee-import-schema-web1-dev";
+    public static readonly Guid TenantId = EmployeeImportSchemaMigrationPlan.TenantId;
+    public const string Catalog = EmployeeImportSchemaMigrationPlan.Catalog;
+    public const string TenantCode = EmployeeImportSchemaMigrationPlan.TenantCode;
+    public const string ShardKey = EmployeeImportSchemaMigrationPlan.ShardKey;
+    public const string Database = EmployeeImportSchemaMigrationPlan.Database;
+    public const string Provider = EmployeeImportSchemaMigrationPlan.Provider;
+    public static IReadOnlyList<string> OrderedMigrationIds => EmployeeImportSchemaMigrationPlan.OrderedMigrationIds;
+}
+
+internal static class EmployeeImportSchemaDevelopmentMigrationGuard
+{
+    public static void ValidateContext(bool devLocal, bool confirm, string actualEnvironment, string requestedEnvironment,
+        string machineName, string expectedMachineName, string endpointHost, uint port, uint expectedPort,
+        string actualServerUuid, string expectedServerUuid, Guid tenantId, string tenantCode, string shard,
+        string catalog, string database, string provider)
+    {
+        Require(devLocal && confirm, "Development migration requires both --dev-local and --confirm.");
+        Require(actualEnvironment == "Development" && requestedEnvironment == "Development",
+            "Development migration requires DOTNET_ENVIRONMENT=Development and --environment Development.");
+        Require(!string.IsNullOrWhiteSpace(machineName) && machineName.Equals(expectedMachineName, StringComparison.OrdinalIgnoreCase),
+            "Current machine is not the registered disposable development machine.");
+        Require(System.Net.IPAddress.TryParse(endpointHost, out var ip) && System.Net.IPAddress.IsLoopback(ip),
+            "Development migration requires a literal loopback MySQL endpoint.");
+        Require(port == expectedPort && port == 3306, "Development MySQL endpoint is not the registered local port 3306.");
+        Require(!string.IsNullOrWhiteSpace(expectedServerUuid) && actualServerUuid.Equals(expectedServerUuid, StringComparison.OrdinalIgnoreCase),
+            "MySQL server UUID is not the registered disposable development instance.");
+        Require(tenantId == EmployeeImportSchemaDevelopmentMigrationPlan.TenantId && tenantCode == EmployeeImportSchemaDevelopmentMigrationPlan.TenantCode &&
+            shard == EmployeeImportSchemaDevelopmentMigrationPlan.ShardKey && catalog.Equals(EmployeeImportSchemaDevelopmentMigrationPlan.Catalog, StringComparison.OrdinalIgnoreCase) &&
+            database.Equals(EmployeeImportSchemaDevelopmentMigrationPlan.Database, StringComparison.OrdinalIgnoreCase) &&
+            provider.Equals(EmployeeImportSchemaDevelopmentMigrationPlan.Provider, StringComparison.OrdinalIgnoreCase),
+            "Target is not the exact registered WEB1 development tenant.");
+    }
+
+    public static void ValidatePending(IReadOnlyList<string> pending)
+        => Require(pending.SequenceEqual(EmployeeImportSchemaDevelopmentMigrationPlan.OrderedMigrationIds, StringComparer.Ordinal),
+            "Development migration pending set is not exactly the approved three-migration chain.");
+
+    public static void ValidateBackup(string path, string expectedSha256, string backupRoot)
+    {
+        Require(!string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path), "A fully qualified local backup path is required.");
+        Require(!string.IsNullOrWhiteSpace(backupRoot) && Path.IsPathFullyQualified(backupRoot), "A registered local backup root is required.");
+        var root = Path.GetFullPath(backupRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var fullPath = Path.GetFullPath(path);
+        Require(fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase), "Backup must be under the registered local backup root.");
+        Require(File.Exists(fullPath), "Registered local backup file does not exist.");
+        Require(!string.IsNullOrWhiteSpace(expectedSha256) && expectedSha256.Length == 64 && expectedSha256.All(Uri.IsHexDigit),
+            "A valid SHA-256 checksum is required for the local backup.");
+        Require((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) == 0, "Backup cannot be a reparse point.");
+        using var stream = File.OpenRead(fullPath);
+        Require(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase),
+            "Local backup SHA-256 does not match the supplied checksum.");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}
+
+internal static class EmployeeImportSchemaMigrationGuard
+{
+    public static void ValidateTarget(Guid tenantId, string catalog, string tenantCode, string shard, string database, string provider)
+    {
+        Require(tenantId == EmployeeImportSchemaMigrationPlan.TenantId, "Tenant ID does not match the approved WEB1 identity.");
+        Require(catalog.Equals(EmployeeImportSchemaMigrationPlan.Catalog, StringComparison.OrdinalIgnoreCase), "Catalog must be hrms_catalog.");
+        Require(tenantCode == EmployeeImportSchemaMigrationPlan.TenantCode && shard == EmployeeImportSchemaMigrationPlan.ShardKey, "Tenant code or shard differs from the approved WEB1 identity.");
+        Require(database.Equals(EmployeeImportSchemaMigrationPlan.Database, StringComparison.OrdinalIgnoreCase), "Physical database must be hrms_web1.");
+        Require(provider.Equals(EmployeeImportSchemaMigrationPlan.Provider, StringComparison.OrdinalIgnoreCase), "Provider must be MySql.");
+    }
+
+    public static void ValidatePending(IReadOnlyList<string> pending)
+        => Require(pending.SequenceEqual(EmployeeImportSchemaMigrationPlan.OrderedMigrationIds, StringComparer.Ordinal),
+            "Complete pending tenant migration set must contain exactly the ordered Employee Import schema migration chain.");
+
+    public static void ValidateApproval(bool confirm, bool backup, bool encrypted, bool retention, bool restore, bool maintenance,
+        string? approval, bool approvalAllowlisted, string? backupReference, string? restoreReference)
+        => Require(confirm && backup && encrypted && retention && restore && maintenance && !string.IsNullOrWhiteSpace(approval) && approvalAllowlisted
+            && !string.IsNullOrWhiteSpace(backupReference) && !string.IsNullOrWhiteSpace(restoreReference),
+            "Plan requires allowlisted explicit approval, encrypted retained backup, isolated restore evidence, and a maintenance window.");
+
+    public static void ValidateRecoveryAuditAbsent(bool exists)
+        => Require(!exists, "EmployeeImportRecoveryAudits already exists; refusing the complete schema chain.");
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}
+
 internal static class EmployeeImportRecoveryAuditMigrationGuard
 {
     public static void ValidateTarget(Guid tenantId, string catalog, string tenantCode, string shard, string database, string provider)
@@ -207,18 +317,27 @@ internal static class EmployeeImportMigrationGuard
             throw new InvalidOperationException("Employee Code Audit migration requires the explicitly selected WEB1 tenant-only plan.");
         if (auditSelected && (!tenantOnly || !approvedInOrder.SequenceEqual([EmployeeCodeAuditMigrationPlan.MigrationId], StringComparer.Ordinal)))
             throw new InvalidOperationException("Employee Code Audit plan requires exactly its one approved migration ID.");
+        var schemaSelected = string.Equals(tenantPlan, EmployeeImportSchemaMigrationPlan.Name, StringComparison.Ordinal);
+        var schemaDevelopmentSelected = string.Equals(tenantPlan, EmployeeImportSchemaDevelopmentMigrationPlan.Name, StringComparison.Ordinal);
         var recoveryAuditSelected = string.Equals(tenantPlan, EmployeeImportRecoveryAuditMigrationPlan.Name, StringComparison.Ordinal);
         var recoveryAuditRequested = approvedInOrder.Contains(EmployeeImportRecoveryAuditMigrationPlan.MigrationId, StringComparer.Ordinal);
-        if (recoveryAuditRequested && (!tenantOnly || !recoveryAuditSelected))
+        if (recoveryAuditRequested && !recoveryAuditSelected && !schemaSelected && !schemaDevelopmentSelected)
             throw new InvalidOperationException("Employee Import Recovery Audit migration requires its explicitly selected WEB1 tenant-only plan.");
         if (recoveryAuditSelected && (!tenantOnly || !approvedInOrder.SequenceEqual([EmployeeImportRecoveryAuditMigrationPlan.MigrationId], StringComparer.Ordinal)))
             throw new InvalidOperationException("Employee Import Recovery Audit plan requires exactly its one approved migration ID.");
+        var schemaRequested = EmployeeImportSchemaMigrationPlan.OrderedMigrationIds.Skip(1).Any(id => approvedInOrder.Contains(id, StringComparer.Ordinal));
+        if (schemaRequested && (!tenantOnly || (!schemaSelected && !schemaDevelopmentSelected)))
+            throw new InvalidOperationException("Employee Import schema migrations require the explicitly selected WEB1 tenant-only plan.");
+        if (schemaSelected && (!tenantOnly || !approvedInOrder.SequenceEqual(EmployeeImportSchemaMigrationPlan.OrderedMigrationIds, StringComparer.Ordinal)))
+            throw new InvalidOperationException("Employee Import schema plan requires exactly the ordered recovery-audit and import-schema migration IDs.");
+        if (schemaDevelopmentSelected && (!tenantOnly || !approvedInOrder.SequenceEqual(EmployeeImportSchemaDevelopmentMigrationPlan.OrderedMigrationIds, StringComparer.Ordinal)))
+            throw new InvalidOperationException("Employee Import development schema plan requires exactly the ordered recovery-audit and import-schema migration IDs.");
         var employeeImportSelected = string.Equals(tenantPlan, EmployeeImportMigrationPlan.Name, StringComparison.Ordinal);
         var employeeImportMigrationRequested = approvedInOrder.Any(id =>
             EmployeeImportMigrationPlan.OrderedMigrationIds.Contains(id, StringComparer.Ordinal));
         if (employeeImportMigrationRequested && (!tenantOnly || !employeeImportSelected))
             throw new InvalidOperationException("Employee Import migrations require the explicitly selected WEB1 tenant-only plan.");
-        if (tenantPlan is not null && !auditSelected && !recoveryAuditSelected && (!tenantOnly || !employeeImportSelected))
+        if (tenantPlan is not null && !auditSelected && !recoveryAuditSelected && !schemaSelected && !schemaDevelopmentSelected && (!tenantOnly || !employeeImportSelected))
             throw new InvalidOperationException($"Unsupported tenant migration plan '{tenantPlan}'.");
     }
 
@@ -274,6 +393,10 @@ internal static class EmployeeImportMigrationGuard
     {
         foreach (var migrationId in EmployeeImportMigrationPlan.OrderedMigrationIds)
             Require(migrationAssemblyMetadata.Contains(migrationId, StringComparison.Ordinal), $"Release MySQL migration assembly is missing '{migrationId}'.");
+        Require(migrationAssemblyMetadata.Contains("20261118120000_AddEmployeeImportMode", StringComparison.Ordinal),
+            "Release MySQL migration assembly is missing '20261118120000_AddEmployeeImportMode'.");
+        Require(migrationAssemblyMetadata.Contains("20261119120000_AddEmployeeImportPreparedTarget", StringComparison.Ordinal),
+            "Release MySQL migration assembly is missing '20261119120000_AddEmployeeImportPreparedTarget'.");
         Require(migrationAssemblyMetadata.Contains("HrmsDbContextModelSnapshot", StringComparison.Ordinal),
             "Release MySQL migration assembly is missing the model snapshot type.");
     }

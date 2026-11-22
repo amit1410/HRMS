@@ -93,6 +93,34 @@ dotnet run --project Backend/HRMS.MigrationHost -- migrate --tenant-only --tenan
 
 This command has not been run against WEB1. It does not access or migrate the catalog schema and performs no seeding. A repeat after the migration is applied is a no-op; any other pending set or identity mismatch fails closed.
 
+## Disposable local WEB1 schema migrations
+
+The explicit `employee-import-schema-web1-dev` plan is separate from all production and recovery-audit plans. It is eligible only when the actual host environment and `--environment` are both `Development`, `--dev-local` and `--confirm` are present, `MigrationHost:LocalDevelopment:Enabled` is true, the current machine name and MySQL server UUID match the registered disposable local instance, both catalog and tenant resolve to loopback port 3306, and the exact WEB1 tenant identity is confirmed. It verifies a local backup under the registered `BackupRoot` against a supplied SHA-256; it does not claim the backup is encrypted and does not require production approval, retention, or isolated-restore flags.
+
+The exact ordered tenant-only set is:
+
+`20261104173339_AddEmployeeImportRecoveryAudit,20261118120000_AddEmployeeImportMode,20261119120000_AddEmployeeImportPreparedTarget`
+
+Configure these non-secret values outside repository settings using verified values; do not invent the machine name or server UUID:
+
+`MigrationHost:LocalDevelopment:Enabled=true`, `MachineName=<registered machine>`, `Port=3306`, `MySqlServerUuid=<registered local UUID>`, and `BackupRoot=<restricted local directory>`.
+
+Validate first:
+
+```powershell
+$env:DOTNET_ENVIRONMENT='Development'
+dotnet run --project Backend/HRMS.MigrationHost -- validate --catalog hrms_catalog --tenant-id 16313e68-2e72-4a6a-b689-79b271cec295 --tenant-code WEB1 --shard web1 --provider MySql --approved-migrations 20261104173339_AddEmployeeImportRecoveryAudit,20261118120000_AddEmployeeImportMode,20261119120000_AddEmployeeImportPreparedTarget
+```
+
+Apply only after validation and disposable-instance checks pass:
+
+```powershell
+$env:DOTNET_ENVIRONMENT='Development'
+dotnet run --project Backend/HRMS.MigrationHost -- migrate --tenant-only --tenant-plan employee-import-schema-web1-dev --environment Development --dev-local --confirm --catalog hrms_catalog --tenant-id 16313e68-2e72-4a6a-b689-79b271cec295 --tenant-code WEB1 --shard web1 --provider MySql --database hrms_web1 --approved-migrations 20261104173339_AddEmployeeImportRecoveryAudit,20261118120000_AddEmployeeImportMode,20261119120000_AddEmployeeImportPreparedTarget --backup-path <backup-under-registered-root> --backup-sha256 <verified-sha256>
+```
+
+No command is eligible if WEB1 cannot be independently established as disposable development infrastructure.
+
 ## API deployment and post-deployment verification
 
 Deploy the compatible API release only after migration approval. Production startup defaults to schema validation and fails clearly when required schema is unavailable; it does not migrate or seed. Development/test hosts may explicitly set `Database:StartupMode=Initialize` for disposable stores.

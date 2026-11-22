@@ -7,7 +7,6 @@ using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence;
 using HRMS.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
-using Xunit.Abstractions;
 
 namespace HRMS.Tests;
 

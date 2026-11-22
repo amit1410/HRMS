@@ -3,7 +3,6 @@ using HRMS.Domain.Entities;
 using HRMS.Domain.Enums;
 using HRMS.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
-using Xunit.Abstractions;
 
 namespace HRMS.Tests;
 

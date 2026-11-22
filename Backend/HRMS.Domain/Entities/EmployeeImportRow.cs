@@ -9,6 +9,8 @@ public sealed class EmployeeImportRow : BaseEntity, ITenantEntity
     public Guid TenantId { get; set; }
     public Guid OperationId { get; set; }
     public int ExcelRowNumber { get; set; }
+    /// <summary>The original employee for an update row. A null Upsert target represents a prepared create.</summary>
+    public Guid? PreparedTargetEmployeeId { get; init; }
     public EmployeeImportRowStatus Status { get; private set; } = EmployeeImportRowStatus.Pending;
     public Guid? EmployeeId { get; private set; }
     public string? EmployeeCode { get; private set; }

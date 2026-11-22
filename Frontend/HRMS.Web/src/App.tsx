@@ -298,7 +298,7 @@ function TenantApplication() {
                   path="bulk-upload"
                   element={
                     <RequirePermission permission={Permissions.employee.import}>
-                      <RequirePermission permission={Permissions.employee.create}>
+                      <RequirePermission anyOf={[Permissions.employee.create, Permissions.employee.edit]}>
                         <RequirePermission permission={Permissions.employeeSensitive.edit}>
                           <EmployeeBulkUploadPage />
                         </RequirePermission>

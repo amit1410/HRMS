@@ -5033,6 +5033,11 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("ImportBatchId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<int>("ImportMode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
+
                     b.Property<Guid>("InitiatedByUserId")
                         .HasColumnType("uniqueidentifier");
 
@@ -5198,6 +5203,9 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                         .HasColumnType("datetime2");
 
                     b.Property<Guid>("OperationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("PreparedTargetEmployeeId")
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<DateTime?>("ProcessingCompletedAtUtc")
@@ -26232,7 +26240,7 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                     b.HasOne("HRMS.Domain.Entities.WelcomeInvitationBatch", "Batch")
                         .WithMany("Attempts")
                         .HasForeignKey("BatchId")
-                        .OnDelete(DeleteBehavior.SetNull);
+                        .OnDelete(DeleteBehavior.ClientSetNull);
 
                     b.HasOne("HRMS.Domain.Entities.Employee", "Employee")
                         .WithMany()

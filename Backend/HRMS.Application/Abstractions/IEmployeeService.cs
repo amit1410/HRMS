@@ -58,7 +58,8 @@ public interface IEmployeeService
         Guid id,
         EmployeePersonalDetailsRequest request,
         CancellationToken cancellationToken = default,
-        bool canEditSensitive = true);
+        bool canEditSensitive = true,
+        bool replaceOptionalIdentifiers = false);
 
     Task<Result<bool>> DeleteAsync(Guid id, CancellationToken cancellationToken = default);
 

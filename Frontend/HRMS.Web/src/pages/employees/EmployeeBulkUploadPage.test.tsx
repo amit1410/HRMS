@@ -3,6 +3,7 @@ import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import { session } from '../../api/session.ts'
+import type { EmployeeBulkUploadPreview } from '../../api/employeeBulkUpload.ts'
 import { Permissions } from '../../auth/permissions.ts'
 import { RequirePermission } from '../../auth/RequirePermission.tsx'
 import { makeUser } from '../../test/fixtures.ts'
@@ -17,7 +18,7 @@ function renderGuarded(permissions: string[] = fullPermissions) {
     <Routes>
       <Route path="/employees/bulk-upload" element={
         <RequirePermission permission={Permissions.employee.import}>
-          <RequirePermission permission={Permissions.employee.create}>
+          <RequirePermission anyOf={[Permissions.employee.create, Permissions.employee.edit]}>
             <RequirePermission permission={Permissions.employeeSensitive.edit}>
               <EmployeeBulkUploadPage />
             </RequirePermission>
@@ -26,7 +27,7 @@ function renderGuarded(permissions: string[] = fullPermissions) {
       } />
       <Route path="/employees/bulk-upload/:operationId" element={
         <RequirePermission permission={Permissions.employee.import}>
-          <RequirePermission permission={Permissions.employee.create}>
+          <RequirePermission anyOf={[Permissions.employee.create, Permissions.employee.edit]}>
             <RequirePermission permission={Permissions.employeeSensitive.edit}>
               <EmployeeBulkUploadPage />
             </RequirePermission>
@@ -39,13 +40,7 @@ function renderGuarded(permissions: string[] = fullPermissions) {
   )
 }
 
-function preview(overrides: Partial<{
-  totalRows: number
-  validRows: number
-  invalidRows: number
-  warningRows: number
-  rows: Array<{ rowNumber: number; status: string; issues: Array<{ fieldName: string; columnName: string; columnNumber: number; errorCode: string; message: string; guidance: string }> }>
-}> = {}) {
+function preview(overrides: Partial<EmployeeBulkUploadPreview> = {}) {
   return {
     totalRows: 1,
     validRows: 1,
@@ -66,11 +61,69 @@ describe('EmployeeBulkUploadPage', () => {
   })
 
   afterEach(() => {
+    vi.unstubAllEnvs()
     stub.restore()
     session.clear()
   })
 
-  it('requires Import, Create and Sensitive Edit permissions before rendering the workflow', () => {
+  it('guards Upsert behind deployment readiness and both write permissions', () => {
+    vi.stubEnv('VITE_ENABLE_EMPLOYEE_IMPORT_UPSERT', 'false')
+    const both = renderGuarded([...fullPermissions, Permissions.employee.edit])
+    expect(screen.getByRole('option', { name: 'Create or Update' })).toBeDisabled()
+    both.unmount()
+    vi.stubEnv('VITE_ENABLE_EMPLOYEE_IMPORT_UPSERT', 'true')
+    for (const permission of [Permissions.employee.create, Permissions.employee.edit]) {
+      const view = renderGuarded([Permissions.employee.import, Permissions.employeeSensitive.edit, permission])
+      expect(screen.getByRole('option', { name: 'Create or Update' })).toBeDisabled()
+      view.unmount()
+    }
+  })
+
+  it('validates, prepares, confirms and shows all actions for a mixed Upsert workbook', async () => {
+    vi.stubEnv('VITE_ENABLE_EMPLOYEE_IMPORT_UPSERT', 'true')
+    const base = '/api/employees/bulk-upload'
+    const operationId = 'bc42beef-0000-4000-8000-000000000021'
+    stub.on('post', `${base}/validate`, () => ({ data: preview({
+      totalRows: 3, validRows: 3, createRows: 1, updateRows: 1, unchangedRows: 1,
+      rows: [
+        { rowNumber: 2, status: 'Create', issues: [] },
+        { rowNumber: 3, status: 'Update', issues: [], changes: ['Address: District'] },
+        { rowNumber: 4, status: 'Unchanged', issues: [] },
+      ],
+    }) }))
+    stub.on('post', `${base}/prepare`, () => ({ data: ok({
+      operationId, confirmationToken: 'one-use', totalRows: 3, summary: 'Prepared mixed rows.', importMode: 'Upsert',
+    }) }))
+    stub.on('post', `${base}/confirm`, () => ({ status: 202, data: ok({
+      operationId, state: 'Queued', statusUrl: `${base}/${operationId}`,
+    }) }))
+    stub.on('get', `${base}/${operationId}`, () => ({ data: ok({
+      operationId, importMode: 'Upsert', state: 'Completed', totalRows: 3, succeededRows: 3, failedRows: 0, skippedRows: 0,
+      lastUpdatedAtUtc: '2026-11-19T06:01:00Z',
+      rows: [
+        { excelRowNumber: 2, status: 'Succeeded', employeeCode: 'NEW-001', action: 'Create' },
+        { excelRowNumber: 3, status: 'Succeeded', employeeCode: 'EMP-001', action: 'Update' },
+        { excelRowNumber: 4, status: 'Succeeded', employeeCode: 'EMP-002', action: 'Unchanged' },
+      ],
+    }) }))
+    renderGuarded([...fullPermissions, Permissions.employee.edit])
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Import mode' }), 'Upsert')
+    await userEvent.upload(screen.getByLabelText(/Choose or drop an Excel workbook/), new File(['xlsx'], 'mixed.xlsx'))
+    await userEvent.click(screen.getByRole('button', { name: 'Validate Workbook' }))
+    expect(await screen.findByText('Address: District')).toBeInTheDocument()
+    expect((stub.callsTo('post', `${base}/validate`)[0]?.body as FormData | undefined)?.get('mode')).toBe('Upsert')
+    await userEvent.click(screen.getByRole('button', { name: 'Prepare Import' }))
+    expect(await screen.findByText(/No employee records have been created or updated/)).toBeInTheDocument()
+    expect((stub.callsTo('post', `${base}/prepare`)[0]?.body as FormData | undefined)?.get('mode')).toBe('Upsert')
+    await userEvent.click(screen.getByRole('button', { name: 'Review confirmation' }))
+    expect(screen.getByRole('alertdialog', { name: 'Enqueue employee creation and updates?' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm and enqueue' }))
+    expect(await screen.findByRole('cell', { name: 'Created' })).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: 'Updated' })).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: 'Unchanged' })).toBeInTheDocument()
+  })
+
+  it('requires Import and Sensitive Edit plus either Create or Edit to open the workflow', () => {
     for (const permissions of [
       [Permissions.employee.import, Permissions.employee.create],
       [Permissions.employee.import, Permissions.employeeSensitive.edit],
@@ -80,6 +133,61 @@ describe('EmployeeBulkUploadPage', () => {
       expect(screen.getByText('Access denied')).toBeInTheDocument()
       view.unmount()
     }
+  })
+
+  it('defaults an editor to Update Only and previews child-only changes', async () => {
+    const validationPath = '/api/employees/bulk-upload/validate'
+    const preparePath = '/api/employees/bulk-upload/prepare'
+    stub.on('post', validationPath, () => ({ data: preview({
+      totalRows: 2, validRows: 2, createRows: 0, updateRows: 1, unchangedRows: 1,
+      rows: [
+        { rowNumber: 2, status: 'Update', issues: [], changes: ['Address: District'] },
+        { rowNumber: 3, status: 'Unchanged', issues: [] },
+      ],
+    }) }))
+    stub.on('post', preparePath, () => ({ data: ok({
+      operationId: 'cd42beef-0000-4000-8000-000000000010', confirmationToken: 'one-use',
+      totalRows: 2, summary: 'Prepared updates.', importMode: 'UpdateOnly',
+    }) }))
+    renderGuarded([Permissions.employee.import, Permissions.employee.edit, Permissions.employeeSensitive.edit])
+    expect(screen.getByRole('combobox', { name: 'Import mode' })).toHaveValue('UpdateOnly')
+    expect(screen.getByRole('option', { name: 'Create Only' })).toBeDisabled()
+    expect(screen.getByRole('option', { name: /Create or Update/ })).toBeDisabled()
+    await userEvent.upload(screen.getByLabelText(/Choose or drop an Excel workbook/), new File(['xlsx'], 'updates.xlsx'))
+    await userEvent.click(screen.getByRole('button', { name: 'Validate Workbook' }))
+    expect(await screen.findByText('Address: District')).toBeInTheDocument()
+    expect((stub.callsTo('post', validationPath)[0]?.body as FormData).get('mode')).toBe('UpdateOnly')
+    await userEvent.click(screen.getByRole('button', { name: 'Prepare Import' }))
+    expect(await screen.findByText(/No employee records have been updated/)).toBeInTheDocument()
+    expect((stub.callsTo('post', preparePath)[0]?.body as FormData).get('mode')).toBe('UpdateOnly')
+  })
+
+  it('requires a fresh preview when the mode changes', async () => {
+    stub.on('post', '/api/employees/bulk-upload/validate', () => ({ data: preview() }))
+    renderGuarded([...fullPermissions, Permissions.employee.edit])
+    await userEvent.upload(screen.getByLabelText(/Choose or drop an Excel workbook/), new File(['xlsx'], 'updates.xlsx'))
+    await userEvent.click(screen.getByRole('button', { name: 'Validate Workbook' }))
+    expect(await screen.findByRole('button', { name: 'Prepare Import' })).toBeEnabled()
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Import mode' }), 'UpdateOnly')
+    expect(screen.queryByRole('button', { name: 'Prepare Import' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Validate Workbook' })).toBeEnabled()
+  })
+
+  it('distinguishes updated and unchanged rows in a completed update operation', async () => {
+    const operationId = 'bc42beef-0000-4000-8000-000000000020'
+    stub.on('get', `/api/employees/bulk-upload/${operationId}`, () => ({ data: ok({
+      operationId, importMode: 'UpdateOnly', state: 'Completed', totalRows: 2, succeededRows: 2, failedRows: 0, skippedRows: 0,
+      startedAtUtc: '2026-11-19T06:00:00Z', completedAtUtc: '2026-11-19T06:01:00Z', lastUpdatedAtUtc: '2026-11-19T06:01:00Z',
+      rows: [
+        { excelRowNumber: 2, status: 'Succeeded', employeeCode: 'EMP-001', action: 'Update' },
+        { excelRowNumber: 3, status: 'Succeeded', employeeCode: 'EMP-002', action: 'Unchanged' },
+      ],
+    }) }))
+    renderAsUser(<Routes><Route path="/employees/bulk-upload/:operationId" element={<EmployeeBulkUploadPage readOnly />} /></Routes>, {
+      route: `/employees/bulk-upload/${operationId}`, user: makeUser({ permissions: [Permissions.employee.import] }),
+    })
+    expect(await screen.findByText('Updated')).toBeInTheDocument()
+    expect(screen.getByText('Unchanged')).toBeInTheDocument()
   })
 
   it('shows the configured 10,000-row maximum by default', async () => {
@@ -315,9 +423,47 @@ describe('EmployeeBulkUploadPage', () => {
     })
     expect(await screen.findByText('PartiallyCompleted')).toBeInTheDocument()
     expect(screen.getByText('Successful rows remain created. Correct failed rows and prepare a new workbook; there is no blind retry for completed rows.')).toBeInTheDocument()
-    expect(screen.getAllByText(/Aadhaar/).length).toBeGreaterThan(1)
+    expect(screen.getByText(/Aadhaar .*9012 could not be accepted/)).toBeInTheDocument()
     expect(document.body).not.toHaveTextContent('123456789012')
     expect(stub.callsTo('get', `/api/employees/bulk-upload/${operationId}`)).toHaveLength(1)
+  })
+
+  it('filters row outcomes and downloads only sanitized failed-row CSV data', async () => {
+    const operationId = 'fc42beef-0000-4000-8000-000000000006'
+    const csvEndpoint = `/api/employees/bulk-upload/${operationId}/failed-rows.csv`
+    stub.on('get', csvEndpoint, () => ({ data: new Blob(['Excel Row,Status\r\n2,Failed']) }))
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    const originalCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const originalRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:errors'), configurable: true })
+    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true })
+    stub.on('get', `/api/employees/bulk-upload/${operationId}`, () => ({ data: ok({
+      operationId, state: 'PartiallyCompleted', totalRows: 3, succeededRows: 1, failedRows: 1, skippedRows: 1,
+      startedAtUtc: '2026-10-28T10:00:00Z', completedAtUtc: '2026-10-28T10:02:00Z', lastUpdatedAtUtc: '2026-10-28T10:02:00Z', summary: 'Processing finished.',
+      rows: [
+        { excelRowNumber: 2, status: 'Failed', employeeCode: 'EMP000002', errorCode: 'employee.validation.Department', message: 'Department code is unavailable.' },
+        { excelRowNumber: 3, status: 'Succeeded', employeeCode: 'EMP000003', errorCode: null, message: null },
+        { excelRowNumber: 4, status: 'Skipped', employeeCode: null, errorCode: 'validation.changed', message: 'Workbook changed.' },
+      ],
+    }) }))
+    try {
+      renderAsUser(<Routes><Route path="/employees/bulk-upload/:operationId" element={<EmployeeBulkUploadPage />} /></Routes>, {
+        route: `/employees/bulk-upload/${operationId}`, user: makeUser({ permissions: fullPermissions }),
+      })
+      expect(await screen.findByText('Department code is unavailable.')).toBeInTheDocument()
+      await userEvent.click(screen.getByRole('button', { name: 'Failed' }))
+      expect(screen.getByText('EMP000002')).toBeInTheDocument()
+      expect(screen.queryByText('EMP000003')).not.toBeInTheDocument()
+      await userEvent.click(screen.getByRole('button', { name: 'Download failed-row CSV' }))
+      await waitFor(() => expect(click).toHaveBeenCalledOnce())
+      expect(stub.callsTo('get', csvEndpoint)[0]?.responseType).toBe('blob')
+    } finally {
+      click.mockRestore()
+      if (originalCreate) Object.defineProperty(URL, 'createObjectURL', originalCreate)
+      else Reflect.deleteProperty(URL, 'createObjectURL')
+      if (originalRevoke) Object.defineProperty(URL, 'revokeObjectURL', originalRevoke)
+      else Reflect.deleteProperty(URL, 'revokeObjectURL')
+    }
   })
 
   it('reopens accepted operations by operation ID and renders paginated tenant history', async () => {

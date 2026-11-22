@@ -25,23 +25,31 @@ public sealed class EmployeeBulkUploadTemplateService(
         using var workbook = new XLWorkbook();
         var instructions = workbook.Worksheets.Add("Instructions");
         var employees = workbook.Worksheets.Add("Employees");
+        AddChildSheets(workbook);
         var lists = workbook.Worksheets.Add(ListsSheetName);
         var listWriter = new ValidationListWriter(workbook, lists);
         listWriter.AddStaticList("Gender", Enum.GetNames<Gender>());
         listWriter.AddStaticList("BloodGroup", Enum.GetNames<BloodGroup>());
         listWriter.AddStaticList("MaritalStatus", Enum.GetNames<MaritalStatus>());
+        listWriter.AddStaticList("Title", ["Brig.", "Capt.", "Col.", "Comm.", "Dr.", "Late", "Lieut.", "Major", "Major General", "Mr.", "Mrs.", "Ms.", "Prof.", "WgCom."]);
+        listWriter.AddStaticList("JobStatus", ["Probation", "Confirmed", "Contractual"]);
+        listWriter.AddStaticList("FamilyRelationship", ["Spouse", "Father", "Mother", "Son", "Daughter", "Brother", "Sister", "Guardian", "Other"]);
         listWriter.AddStaticList("EmploymentChangeReason", Enum.GetNames<EmploymentChangeReason>().Where(x => x != nameof(EmploymentChangeReason.Unspecified)));
         listWriter.AddStaticList("EmploymentType", Enum.GetNames<EmploymentType>().Where(x => x != nameof(EmploymentType.Unspecified)));
-        listWriter.AddStaticList("EmployeeStatus", Enum.GetNames<EmployeeStatus>());
+        listWriter.AddStaticList("AccountType", Enum.GetNames<AccountType>());
+        listWriter.AddStaticList("AccountPurpose", Enum.GetNames<AccountPurpose>());
+        listWriter.AddStaticList("BankAccountStatus", [nameof(BankAccountStatus.Active)]);
         listWriter.AddStaticList("YesNo", ["Yes", "No"]);
         listWriter.AddStaticList("Empty", [string.Empty]);
 
         foreach (var master in masters)
             WriteMasterSheet(workbook, master, listWriter);
+        listWriter.AddStaticList("Citizenship", masters.Single(x => x.Name == "Countries").Rows.Select(x => x.Name).Distinct());
 
         var columns = EmployeeColumns();
         WriteEmployeeSheet(employees, columns, _lastEmployeeInputRow);
         AddDropdowns(employees, columns, masters, listWriter, _lastEmployeeInputRow);
+        AddChildSheetDropdowns(workbook, listWriter);
         WriteInstructions(instructions);
         lists.Visibility = XLWorksheetVisibility.Hidden;
 
@@ -102,10 +110,10 @@ public sealed class EmployeeBulkUploadTemplateService(
         var workLocations = await db.WorkLocations.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.IsActive).OrderBy(x => x.Code)
             .Select(x => new MasterValue(x.Code, x.Name)).ToListAsync(ct);
-        var costCenters = await db.CostCenters.IgnoreQueryFilters()
+        var positionReasons = await db.PositionChangeReasons.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.IsActive).OrderBy(x => x.Code)
             .Select(x => new MasterValue(x.Code, x.Name)).ToListAsync(ct);
-        var positionReasons = await db.PositionChangeReasons.IgnoreQueryFilters()
+        var banks = await db.Banks.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId && x.IsActive).OrderBy(x => x.Code)
             .Select(x => new MasterValue(x.Code, x.Name)).ToListAsync(ct);
 
@@ -133,17 +141,22 @@ public sealed class EmployeeBulkUploadTemplateService(
             new("Designations", designations),
             new("Employee Types", employeeTypes),
             new("Work Locations", workLocations),
-            new("Cost Centers", costCenters),
             new("Position Change Reasons", positionReasons),
+            new("Banks", banks),
             new("Countries", activeCountries.Select(x => new MasterValue(x.Code, x.Name)).ToList()),
             new("States", activeStates.Select(x => new MasterValue(x.Code, x.Name, activeCountries.FirstOrDefault(c => c.Id == x.CountryId)?.Code)).ToList(), "Country Code"),
-            new("Cities", activeCities.Select(x => new MasterValue(x.Code, x.Name, activeStates.FirstOrDefault(s => s.Id == x.StateId)?.Code)).ToList(), "State Code")
+            new("Cities", activeCities.Select(x =>
+            {
+                var state = activeStates.FirstOrDefault(s => s.Id == x.StateId);
+                var country = activeCountries.FirstOrDefault(c => c.Id == state?.CountryId);
+                return new MasterValue(x.Code, x.Name, state?.Code, $"{country?.Code}|{state?.Code}");
+            }).ToList(), "State Code")
         ];
     }
 
     private static List<EmployeeColumn> EmployeeColumns() =>
     [
-        new("PersonalDetails.Salutation", "Salutation", false, "Example: Ms."),
+        new("PersonalDetails.Salutation", "Title", false, "Example: Ms."),
         new("PersonalDetails.FirstName", "First Name *", true, "Example: Asha. Required; maximum 100 characters."),
         new("PersonalDetails.MiddleName", "Middle Name", false, "Example: Rani."),
         new("PersonalDetails.LastName", "Last Name *", true, "Example: Rao. Required; maximum 100 characters."),
@@ -156,7 +169,7 @@ public sealed class EmployeeBulkUploadTemplateService(
         new("PersonalDetails.BirthCityId", "Birth City Code", false, "Enter a City Code from the Cities sheet; filtered by Birth State Code."),
         new("PersonalDetails.Religion", "Religion", false, "Example: Hindu."),
         new("PersonalDetails.Caste", "Caste", false, "Optional free text."),
-        new("PersonalDetails.Citizenship", "Citizenship", false, "Example: Indian. This request field is free text."),
+        new("PersonalDetails.Citizenship", "Citizenship Country", false, "Select a country name. Existing citizenship labels remain valid."),
         new("PersonalDetails.EsicApplicable", "ESIC Applicable", false, "Enter Yes or No."),
         new("PersonalDetails.EsicNumber", "ESIC Number", false, "Required when ESIC Applicable is Yes."),
         new("PersonalDetails.PfNumber", "PF Number", false, "Optional free text."),
@@ -165,18 +178,17 @@ public sealed class EmployeeBulkUploadTemplateService(
         new("PersonalDetails.Gratuity", "Gratuity", false, "Enter Yes or No."),
         new("PersonalDetails.Pension", "Pension", false, "Enter Yes or No."),
         new("PersonalDetails.AadhaarNumber", "Aadhaar Number *", true, "Required; exactly 12 digits."),
-        new("PersonalDetails.PanNumber", "PAN *", true, "Required; format ABCDE1234F."),
+        new("PersonalDetails.PanNumber", "PAN Number *", true, "Required; format ABCDE1234F."),
         new("PersonalDetails.DateOfJoining", "Date of Joining *", true, "Required. Example: 2026-04-01.", "yyyy-mm-dd"),
-        new("PersonalDetails.JobStatus", "Job Status *", true, "Required free-text status (maximum 100 characters). Example: On Probation."),
+        new("PersonalDetails.JobStatus", "Job Status *", true, "Choose a status from the Personal Details list. Legacy status text remains supported."),
         new("Contact.OfficialEmail", "Official Email", false, "Optional; must be a valid email when supplied."),
         new("Contact.PersonalEmail", "Personal Email", false, "Optional; must be a valid email when supplied."),
         new("Contact.AlternateEmail", "Alternate Email", false, "Optional; must be a valid email when supplied."),
-        new("Contact.OfficialPhone", "Official Phone", false, "Optional; maximum 30 characters."),
-        new("Contact.PersonalPhone", "Personal Phone", false, "Optional; maximum 30 characters."),
-        new("Contact.EmergencyNumber", "Emergency Number", false, "Optional; maximum 30 characters."),
-        new("Contact.SameAsCurrentAddress", "Same As Current Address", false, "Enter Yes or No."),
-        new("InitialEmployment.EmployeeCode", "Manual Employee Code", false, "Only enter a code when the tenant is configured for manual assignment. Leave blank for generated codes."),
-        new("InitialEmployment.EffectiveFrom", "Employment Effective From *", true, "Required and must equal Date of Joining.", "yyyy-mm-dd"),
+        new("Contact.OfficialPhone", "Mobile Number", false, "Optional; maximum 30 characters."),
+        new("Contact.PersonalPhone", "Alternate Mobile Number", false, "Optional; maximum 30 characters."),
+        new("Contact.SameAsCurrentAddress", EmployeeBulkAddressLayout.SameAsCurrentLabel, false, "Yes copies Current Address to Permanent Address. Leave the Permanent Address worksheet empty for this employee."),
+        new("InitialEmployment.EmployeeCode", "Manual Employee Code", false, "Use this code to match existing employees in Update Only and Create or Update. New employees follow the tenant's code assignment rules."),
+        new("InitialEmployment.EffectiveFrom", "Employment Effective From *", true, "New employees: match Date of Joining. Existing employees: enter the effective date of the position change.", "yyyy-mm-dd"),
         new("InitialEmployment.HoldingCompanyId", "Holding Company Code", false, "Select a code from the Holding Companies sheet."),
         new("InitialEmployment.LobId", "LOB Code", false, "Filtered by Holding Company Code."),
         new("InitialEmployment.OrganisationId", "Organization Code", false, "Select a code from the Organizations sheet; this master is not parented."),
@@ -191,16 +203,9 @@ public sealed class EmployeeBulkUploadTemplateService(
         new("InitialEmployment.EmployeeTypeId", "Employee Type Code", false, "Select a code from the Employee Types sheet."),
         new("InitialEmployment.CountryLocationId", "Country Location Code", false, "Select a country code from the Countries sheet."),
         new("InitialEmployment.WorkLocationId", "Work Location Code", false, "Select a code from the Work Locations sheet."),
-        new("InitialEmployment.CostCenterId", "Cost Center Code", false, "Select a code from the Cost Centers sheet."),
         new("InitialEmployment.ManagerId", "Manager Employee Code", false, "Optional. Enter an existing employee code; no employee directory is included in this workbook."),
         new("InitialEmployment.PositionChangeReasonId", "Position Change Reason Code", false, "Select a code from the Position Change Reasons sheet."),
-        new("InitialEmployment.ChangeReason", "Employment Change Reason *", true, "Initial onboarding uses NewJoining."),
-        new("InitialEmployment.ChangeReasonDescription", "Change Reason Description", false, "Optional; maximum 500 characters."),
-        new("InitialEmployment.BusinessRole", "Business Role", false, "Optional; maximum 200 characters."),
-        new("InitialEmployment.GradeLevel", "Grade Level", false, "Optional snapshot text; maximum 50 characters."),
-        new("InitialEmployment.CareerGroup", "Career Group", false, "Optional; maximum 100 characters."),
-        new("InitialEmployment.EmploymentType", "Employment Type *", true, "Required enum value."),
-        new("InitialEmployment.EmploymentStatus", "Employment Status", false, "Enum value; defaults to Active."),
+        new("InitialEmployment.ChangeReason", "Employment Change Reason *", true, "New employees use NewJoining. Existing employees require a position change reason."),
     ];
 
     private static void WriteEmployeeSheet(IXLWorksheet ws, IReadOnlyList<EmployeeColumn> columns, int employeeInputRows)
@@ -218,6 +223,10 @@ public sealed class EmployeeBulkUploadTemplateService(
             ws.Column(i + 1).Width = Math.Clamp(column.Header.Length + 3, 16, 32);
             if (column.DateFormat is not null)
                 ws.Range(2, i + 1, employeeInputRows, i + 1).Style.DateFormat.Format = column.DateFormat;
+            else if (column.Header is "Manual Employee Code" or "Mobile Number" or "Alternate Mobile Number" or
+                "Aadhaar Number *" or "PAN Number *" or "ESIC Number" or "PF Number" or "UAN Number" or "Mediclaim Number" ||
+                column.Header.Contains("Code", StringComparison.Ordinal))
+                ws.Column(i + 1).Style.NumberFormat.Format = "@";
         }
 
         ws.Row(1).Height = 42;
@@ -261,10 +270,9 @@ public sealed class EmployeeBulkUploadTemplateService(
         var index = columns.Select((x, i) => (x.Header, Column: i + 1)).ToDictionary(x => x.Header, x => x.Column);
         var direct = new Dictionary<string, string>
         {
-            ["Gender"] = "Gender", ["Blood Group"] = "BloodGroup", ["Marital Status"] = "MaritalStatus",
+            ["Title"] = "Title", ["Job Status *"] = "JobStatus", ["Gender"] = "Gender", ["Blood Group"] = "BloodGroup", ["Marital Status"] = "MaritalStatus",
             ["ESIC Applicable"] = "YesNo", ["Gratuity"] = "YesNo", ["Pension"] = "YesNo",
-            ["Same As Current Address"] = "YesNo", ["Employment Change Reason *"] = "EmploymentChangeReason",
-            ["Employment Type *"] = "EmploymentType", ["Employment Status"] = "EmployeeStatus"
+            [EmployeeBulkAddressLayout.SameAsCurrentLabel] = "YesNo", ["Employment Change Reason *"] = "EmploymentChangeReason"
         };
         foreach (var pair in direct)
             lists.ApplyDirect(ws, index[pair.Key], pair.Value, employeeInputRows);
@@ -272,7 +280,7 @@ public sealed class EmployeeBulkUploadTemplateService(
         foreach (var masterName in new[]
         {
             "Holding Companies", "Organizations", "Departments", "Grades", "Designations",
-            "Employee Types", "Work Locations", "Cost Centers", "Position Change Reasons", "Countries"
+            "Employee Types", "Work Locations", "Position Change Reasons", "Countries"
         })
         {
             var header = masterName switch
@@ -280,12 +288,10 @@ public sealed class EmployeeBulkUploadTemplateService(
                 "Holding Companies" => "Holding Company Code",
                 "Organizations" => "Organization Code",
                 "Departments" => "Department Code *",
-                "Functions" => "Function Code",
                 "Grades" => "Grade Code",
                 "Designations" => "Designation Code *",
                 "Employee Types" => "Employee Type Code",
                 "Work Locations" => "Work Location Code",
-                "Cost Centers" => "Cost Center Code",
                 "Position Change Reasons" => "Position Change Reason Code",
                 _ => "Country Location Code"
             };
@@ -294,32 +300,47 @@ public sealed class EmployeeBulkUploadTemplateService(
 
         lists.ApplyDirect(ws, index["Birth Country Code"], "Countries", employeeInputRows);
         lists.ApplyDependent(ws, index["Birth State Code"], index["Birth Country Code"], "Countries", "States", employeeInputRows);
-        lists.ApplyDependent(ws, index["Birth City Code"], index["Birth State Code"], "States", "Cities", employeeInputRows);
+        lists.ApplyDependent(ws, index["Birth City Code"], index["Birth State Code"], "States", "Cities", employeeInputRows, index["Birth Country Code"]);
         lists.ApplyDependent(ws, index["LOB Code"], index["Holding Company Code"], "Holding Companies", "Lines of Business", employeeInputRows);
         lists.ApplyDependent(ws, index["Sub Department Code"], index["Department Code *"], "Departments", "Sub Departments", employeeInputRows);
         lists.ApplyDependent(ws, index["Section Code"], index["Sub Department Code"], "Sub Departments", "Sections", employeeInputRows);
         lists.ApplyDependent(ws, index["Sub Section Code"], index["Section Code"], "Sections", "Sub Sections", employeeInputRows);
         lists.ApplyDirect(ws, index["Function Code"], "Functions", employeeInputRows);
         lists.ApplyDependent(ws, index["Sub Function Code"], index["Function Code"], "Functions", "Sub Functions", employeeInputRows);
-        lists.ApplyDirect(ws, index["Country Location Code"], "Countries", employeeInputRows);
+        lists.ApplyDirect(ws, index["Citizenship Country"], "Citizenship", employeeInputRows);
+        foreach (var header in new[] { "Birth Country Code", "Birth State Code", "Birth City Code", "Holding Company Code",
+            "LOB Code", "Organization Code", "Sub Department Code", "Section Code", "Sub Section Code", "Function Code",
+            "Sub Function Code", "Grade Code", "Employee Type Code", "Country Location Code", "Work Location Code",
+            "Position Change Reason Code", "Citizenship Country" })
+            ws.Cell(2, index[header]).GetDataValidation().ShowErrorMessage = false;
     }
 
     private static void WriteInstructions(IXLWorksheet ws)
     {
+        ws.Cell("B1").Value = "4";
         ws.Cell("A1").Value = "Employee Bulk Upload Template";
         ws.Cell("A1").Style.Font.Bold = true;
         ws.Cell("A1").Style.Font.FontSize = 18;
         var lines = new[]
         {
             "Use one employee per row on the Employees sheet. Do not rename sheets or column headings.",
-            "Red headings with * are mandatory. Values marked as codes must match the Code column on the matching reference sheet.",
-            "Employee code is generated according to tenant configuration. Only enter Manual Employee Code when the tenant is configured for manual assignment; otherwise leave it blank.",
-            "Date of Joining and Employment Effective From must match. Use dates in yyyy-mm-dd format.",
-            "Initial onboarding requires Employment Change Reason = NewJoining. Department, Designation, Job Status, Aadhaar, PAN, names, joining date, and employment type are required by current validation.",
+            "For new employee rows, complete every column marked with *. Master codes must match the Code column on the corresponding reference sheet.",
+            "Create Only follows the tenant's code assignment rules. Leave Manual Employee Code blank when creating with generated codes.",
+            "Update Only and Create or Update both require Manual Employee Code on every row. In Create or Update, a new code requires all onboarding values and manual assignment.",
+            "For an existing code, leave cells blank to retain their values. Use #CLEAR to clear a supported optional field and enter child record IDs to edit existing records.",
+            "For a new employee, Date of Joining and Employment Effective From must match. Enter dates using yyyy-mm-dd.",
+            "Initial onboarding requires Employment Change Reason = NewJoining. This template uses FullTime and Active as the initial employment defaults. Department, Designation, Job Status, Aadhaar, PAN, names and joining date are required.",
             "Manager Employee Code is free entry because the workbook deliberately contains no employee directory or sensitive employee records.",
             "Active master data is tenant-specific except Countries, States, and Cities, which are shared geographic references. Internal database IDs are not included.",
             "Dropdowns use workbook-defined names. Dependent dropdowns use INDIRECT/VLOOKUP formulas and are best supported in desktop Excel; some spreadsheet viewers may not evaluate them. Server-side import validation remains authoritative.",
-            "This workbook is a data-entry template only. It does not upload or validate employee data."
+            "Upload and validate this workbook from Employee Bulk Upload.",
+            "Workbook version 4 has separate Current Address and Permanent Address worksheets. Link each row by Employee Code. Leave record IDs and clear markers blank for new employees.",
+            "Use one row per employee on each address worksheet. For updates a blank address ID matches by employee and address type. Leave omitted values blank and use #CLEAR on individual optional fields.",
+            "Choose Country and State codes. City / Town accepts a city code from the selected state or a locality name entered as text. Select Yes on Employees to keep Permanent Address the same as Current Address.",
+            "Older workbooks with EmployeeAddresses remain supported. Use either the legacy sheet or the two separate worksheets for the workbook.",
+            "Employment details, job status changes and new effective-dated positions require Employment History Change permission. Existing positions require an effective date and a change reason.",
+            "Use Manager Employee Code on Employees for the L1 manager. Use EmployeeSupervisors for L2 to L5, Time, ERO and CHRO. Enter codes of employees already in the tenant.",
+            "Use the employee workflows for joining-date corrections and historical job status. Official Email, Aadhaar and PAN accept replacement values."
         };
         for (var i = 0; i < lines.Length; i++)
         {
@@ -329,6 +350,83 @@ public sealed class EmployeeBulkUploadTemplateService(
         ws.Column(1).Width = 115;
         ws.SheetView.FreezeRows(2);
         ws.TabColor = XLColor.FromHtml("#264653");
+    }
+
+    private static void AddChildSheets(XLWorkbook workbook)
+    {
+        foreach (var (name, _) in EmployeeBulkAddressLayout.Sheets)
+            AddChildSheet(workbook, name, EmployeeBulkAddressLayout.Headers);
+        AddChildSheet(workbook, "EmployeeFamily", ["Employee Code", "Family Record ID", "Title", "First Name *", "Middle Name", "Last Name *", "Relationship *", "Gender", "Date of Birth", "Blood Group", "Occupation", "Is Dependent", "Is Nominee", "Nominee Percentage", "Clear Optional Fields"]);
+        AddChildSheet(workbook, "EmployeeBankDetails", ["Employee Code", "Bank Detail ID", "Bank Code *", "Account Holder Name *", "Account Number *", "Account Type", "Account Purpose", "Status", "IFSC Code", "Branch Name", "Effective From", "Clear Optional Fields"]);
+        AddChildSheet(workbook, "EmployeePreviousEmployment", ["Employee Code", "Previous Employment ID", "Company *", "Designation", "Location", "Employment Type", "Start Date", "End Date", "Clear Optional Fields"]);
+        AddChildSheet(workbook, "EmployeeSupervisors", ["Employee Code", "Supervisor Record ID", "L2 Manager Code", "L3 Manager Code", "L4 Manager Code", "L5 Manager Code", "Time Manager Code", "ERO Code", "CHRO Manager Code"]);
+    }
+
+    private static void AddChildSheet(XLWorkbook workbook, string name, IReadOnlyList<string> headers)
+    {
+        var ws = workbook.Worksheets.Add(name);
+        WriteTableHeader(ws, headers);
+        ws.SheetView.FreezeRows(1);
+        ws.Range(1, 1, 10001, headers.Count).SetAutoFilter();
+        ws.TabColor = XLColor.FromHtml("#6C5B7B");
+        for (var i = 0; i < headers.Count; i++)
+        {
+            ws.Column(i + 1).Width = Math.Clamp(headers[i].Length + 4, 16, 30);
+            if (headers[i].EndsWith("Code", StringComparison.Ordinal) || headers[i].EndsWith("ID", StringComparison.Ordinal) ||
+                headers[i] is "Account Number *" or EmployeeBulkAddressLayout.Postal or "Country" or "State" or EmployeeBulkAddressLayout.City)
+                ws.Column(i + 1).Style.NumberFormat.Format = "@";
+            if (headers[i] is "Start Date" or "End Date" or "Date of Birth" or "Effective From")
+                ws.Column(i + 1).Style.DateFormat.Format = "yyyy-mm-dd";
+        }
+        var rowHelp = EmployeeBulkAddressLayout.Sheets.Any(item => item.Name == name)
+            ? "Match an Employees row by employee code. A blank address record ID matches the address type of this worksheet. An explicit ID must belong to the same employee and address type."
+            : "Link this row to Employees using the stable Employee Code. Leave the record ID blank to add a child row; provide it to update an existing row.";
+        ws.Cell(2, 1).CreateComment().AddText(rowHelp);
+    }
+
+    private static void AddChildSheetDropdowns(XLWorkbook workbook, ValidationListWriter lists)
+    {
+        foreach (var (name, _) in EmployeeBulkAddressLayout.Sheets)
+        {
+            var sheet = workbook.Worksheet(name);
+            ApplyChildList(sheet, "Country", lists, "Countries");
+            ApplyChildDependentList(sheet, "State", "Country", lists, "Countries", "States");
+            ApplyChildDependentList(sheet, EmployeeBulkAddressLayout.City, "State", lists, "States", "Cities", "Country");
+            foreach (var header in new[] { "Country", "State", EmployeeBulkAddressLayout.City })
+            {
+                var column = sheet.Row(1).CellsUsed().Single(x => x.GetString() == header).Address.ColumnNumber;
+                // Server validation resolves existing parents on sparse updates and allows free-text localities.
+                sheet.DataValidations.Single(rule => rule.Ranges.Any(range => range.RangeAddress.FirstAddress.ColumnNumber == column))
+                    .ShowErrorMessage = false;
+            }
+        }
+        ApplyChildList(workbook.Worksheet("EmployeeFamily"), "Gender", lists, "Gender");
+        ApplyChildList(workbook.Worksheet("EmployeeFamily"), "Title", lists, "Title");
+        ApplyChildList(workbook.Worksheet("EmployeeFamily"), "Relationship *", lists, "FamilyRelationship");
+        ApplyChildList(workbook.Worksheet("EmployeeFamily"), "Blood Group", lists, "BloodGroup");
+        ApplyChildList(workbook.Worksheet("EmployeeFamily"), "Is Nominee", lists, "YesNo");
+        ApplyChildList(workbook.Worksheet("EmployeeFamily"), "Is Dependent", lists, "YesNo");
+        ApplyChildList(workbook.Worksheet("EmployeeBankDetails"), "Bank Code *", lists, "Banks");
+        ApplyChildList(workbook.Worksheet("EmployeeBankDetails"), "Account Type", lists, "AccountType");
+        ApplyChildList(workbook.Worksheet("EmployeeBankDetails"), "Account Purpose", lists, "AccountPurpose");
+        ApplyChildList(workbook.Worksheet("EmployeeBankDetails"), "Status", lists, "BankAccountStatus");
+        ApplyChildList(workbook.Worksheet("EmployeePreviousEmployment"), "Employment Type", lists, "EmploymentType");
+    }
+
+    private static void ApplyChildList(IXLWorksheet sheet, string header, ValidationListWriter lists, string listKey)
+    {
+        var column = sheet.Row(1).CellsUsed().Single(x => x.GetString() == header).Address.ColumnNumber;
+        lists.ApplyDirect(sheet, column, listKey, 10001);
+    }
+
+    private static void ApplyChildDependentList(IXLWorksheet sheet, string childHeader, string parentHeader,
+        ValidationListWriter lists, string parentSheet, string childSheet, string? grandparentHeader = null)
+    {
+        var childColumn = sheet.Row(1).CellsUsed().Single(x => x.GetString() == childHeader).Address.ColumnNumber;
+        var parentColumn = sheet.Row(1).CellsUsed().Single(x => x.GetString() == parentHeader).Address.ColumnNumber;
+        var grandparentColumn = grandparentHeader is null ? (int?)null :
+            sheet.Row(1).CellsUsed().Single(x => x.GetString() == grandparentHeader).Address.ColumnNumber;
+        lists.ApplyDependent(sheet, childColumn, parentColumn, parentSheet, childSheet, 10001, grandparentColumn);
     }
 
     private static void WriteTableHeader(IXLWorksheet ws, IReadOnlyList<string> headers)
@@ -350,7 +448,7 @@ public sealed class EmployeeBulkUploadTemplateService(
     }
 
     private sealed record EmployeeColumn(string PropertyPath, string Header, bool Required, string Help, string? DateFormat = null);
-    private sealed record MasterValue(string Code, string Name, string? ParentCode = null);
+    private sealed record MasterValue(string Code, string Name, string? ParentCode = null, string? ParentKey = null);
     private sealed record MasterSheet(string Name, IReadOnlyList<MasterValue> Rows, string? ParentHeader = null);
 
     private sealed class ValidationListWriter(XLWorkbook workbook, IXLWorksheet ws)
@@ -399,52 +497,56 @@ public sealed class EmployeeBulkUploadTemplateService(
         }
 
         public void ApplyDependent(IXLWorksheet sheet, int column, int parentColumn, string parentSheet,
-            string childSheet, int finalRow)
+            string childSheet, int finalRow, int? grandparentColumn = null)
         {
-            var child = masterRowsBySheet[childSheet];
-            var parentGroups = child
-                .GroupBy(x => x.ParentCode ?? string.Empty, StringComparer.OrdinalIgnoreCase)
-                .OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase).ToList();
-            var mapColumn = nextListColumn++;
-            var valueColumn = nextListColumn++;
-            var mapStart = 2;
-            ws.Cell(1, mapColumn).Value = $"{parentSheet} to {childSheet}";
-            ws.Cell(1, valueColumn).Value = "Defined Name";
-            var mapRow = mapStart;
-
-            foreach (var group in parentGroups)
-            {
-                var rangeName = $"ChildList_{++nextRangeNumber}";
-                var listColumn = nextListColumn++;
-                var start = 2;
-                var valueRow = start;
-                foreach (var item in group.OrderBy(x => x.Code, StringComparer.OrdinalIgnoreCase))
-                    WriteText(ws.Cell(valueRow++, listColumn), item.Code);
-                if (valueRow == start)
-                    WriteText(ws.Cell(valueRow++, listColumn), string.Empty);
-                workbook.DefinedNames.Add(rangeName, ws.Range(start, listColumn, valueRow - 1, listColumn));
-                WriteText(ws.Cell(mapRow, mapColumn), group.Key);
-                WriteText(ws.Cell(mapRow, valueColumn), rangeName);
-                mapRow++;
-            }
-
-            if (parentGroups.Count > 0)
-            {
-                var mapName = $"Map_{Sanitize(parentSheet)}_{Sanitize(childSheet)}";
-                workbook.DefinedNames.Add(mapName, ws.Range(mapStart, mapColumn, mapRow - 1, valueColumn));
-                var parentLetter = XLHelper.GetColumnLetterFromNumber(parentColumn);
-                var formula = $"=INDIRECT(IFERROR(VLOOKUP(${parentLetter}2,{mapName},2,FALSE),\"List_Empty\"))";
-                var validation = sheet.Range(2, column, finalRow, column).CreateDataValidation();
-                validation.List(formula);
-                validation.IgnoreBlanks = true;
-                validation.InCellDropdown = true;
-                validation.ShowErrorMessage = true;
-                validation.ErrorTitle = "Select a dependent value";
-                validation.ErrorMessage = "Select a parent code first, then choose a matching child code.";
-            }
-            else
+            var mapName = $"Map_{Sanitize(parentSheet)}_{Sanitize(childSheet)}";
+            if (masterRowsBySheet[childSheet].Count == 0)
             {
                 ApplyDirect(sheet, column, childSheet, finalRow);
+                return;
+            }
+            if (!workbook.DefinedNames.Contains(mapName)) WriteMap(mapName);
+            var parent = $"${XLHelper.GetColumnLetterFromNumber(parentColumn)}2";
+            if (grandparentColumn is int grandparent)
+                parent = $"${XLHelper.GetColumnLetterFromNumber(grandparent)}2&\"|\"&{parent}";
+            var validation = sheet.Range(2, column, finalRow, column).CreateDataValidation();
+            validation.List($"=INDIRECT(IFERROR(VLOOKUP({parent},{mapName},2,FALSE),\"List_Empty\"))");
+            validation.IgnoreBlanks = true;
+            validation.InCellDropdown = true;
+            validation.ShowErrorMessage = true;
+            validation.ErrorTitle = "Select a dependent value";
+            validation.ErrorMessage = "Select a parent code first, then choose a matching child code.";
+
+            void WriteMap(string name)
+            {
+                var child = masterRowsBySheet[childSheet];
+                var parentGroups = child
+                    .GroupBy(x => x.ParentKey ?? x.ParentCode ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase).ToList();
+                var mapColumn = nextListColumn++;
+                var valueColumn = nextListColumn++;
+                var mapStart = 2;
+                ws.Cell(1, mapColumn).Value = $"{parentSheet} to {childSheet}";
+                ws.Cell(1, valueColumn).Value = "Defined Name";
+                var mapRow = mapStart;
+
+                foreach (var group in parentGroups)
+                {
+                    var rangeName = $"ChildList_{++nextRangeNumber}";
+                    var listColumn = nextListColumn++;
+                    var start = 2;
+                    var valueRow = start;
+                    foreach (var item in group.OrderBy(x => x.Code, StringComparer.OrdinalIgnoreCase))
+                        WriteText(ws.Cell(valueRow++, listColumn), item.Code);
+                    if (valueRow == start)
+                        WriteText(ws.Cell(valueRow++, listColumn), string.Empty);
+                    workbook.DefinedNames.Add(rangeName, ws.Range(start, listColumn, valueRow - 1, listColumn));
+                    WriteText(ws.Cell(mapRow, mapColumn), group.Key);
+                    WriteText(ws.Cell(mapRow, valueColumn), rangeName);
+                    mapRow++;
+                }
+
+                workbook.DefinedNames.Add(name, ws.Range(mapStart, mapColumn, mapRow - 1, valueColumn));
             }
         }
 

@@ -42,14 +42,34 @@ internal static class EmployeeImportMySqlFailureDiagnostics
         return "ProviderOperation";
     }
 
-    private static string ErrorCode(Exception exception) => exception switch
+    private static string ErrorCode(Exception exception)
     {
-        MySqlException mysql => $"MYSQL_{mysql.Number}",
-        TimeoutException => "TIMEOUT",
-        OperationCanceledException => "CANCELED",
-        InvalidOperationException => "INVALID_OPERATION",
-        _ => "UNEXPECTED_EXCEPTION"
-    };
+        var message = exception.Message;
+        if (message.StartsWith("HTTP_CONFIRMATION_", StringComparison.Ordinal))
+            return message;
+        if (message.StartsWith("F1_", StringComparison.Ordinal))
+            return message.Split(' ', 2)[0];
+        if (message.StartsWith("WORKER_", StringComparison.Ordinal))
+            return message;
+        var marker = "(observed ";
+        var start = message.IndexOf(marker, StringComparison.Ordinal);
+        if (start >= 0)
+        {
+            start += marker.Length;
+            var end = message.IndexOf(' ', start);
+            if (end > start && int.TryParse(message[start..end], out var statusCode) && statusCode is >= 400 and <= 599)
+                return $"HTTP_{statusCode}";
+        }
+
+        return exception switch
+        {
+            MySqlException mysql => $"MYSQL_{mysql.Number}",
+            TimeoutException => "TIMEOUT",
+            OperationCanceledException => "CANCELED",
+            InvalidOperationException => "INVALID_OPERATION",
+            _ => "UNEXPECTED_EXCEPTION"
+        };
+    }
 
     private static string Remediation(string category) => category switch
     {
@@ -68,4 +88,5 @@ public sealed record EmployeeImportMySqlFailureDiagnostic(
     string Category,
     string ErrorCode,
     string Remediation,
-    string? FailingCheckpoint = null);
+    string? FailingCheckpoint = null,
+    EmployeeImportPreparationDiagnostic? Preparation = null);

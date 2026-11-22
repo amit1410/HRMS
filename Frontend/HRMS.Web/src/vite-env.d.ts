@@ -16,6 +16,7 @@ interface ImportMetaEnv {
   readonly VITE_API_ORIGIN_TEMPLATE?: string
   /** Maximum employee rows accepted by the upload workflow; must match EmployeeBulkUpload:MaximumEmployeeRows. */
   readonly VITE_EMPLOYEE_BULK_UPLOAD_MAX_ROWS?: string
+  readonly VITE_ENABLE_EMPLOYEE_IMPORT_UPSERT?: string
 }
 
 interface ImportMeta {

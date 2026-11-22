@@ -18,7 +18,7 @@ public sealed class ProviderCombinationRoutingTests : IAsyncLifetime
 {
     private SqlServerAcceptanceRun? _sqlServerRun;
 
-    public async Task InitializeAsync()
+    public async ValueTask InitializeAsync()
     {
         _sqlServerRun = SqlServerAcceptanceRun.FromEnvironment();
         if (_sqlServerRun is null)
@@ -30,7 +30,7 @@ public sealed class ProviderCombinationRoutingTests : IAsyncLifetime
         await _sqlServerRun.MigrateAsync();
     }
 
-    public async Task DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         if (_sqlServerRun is not null)
         {

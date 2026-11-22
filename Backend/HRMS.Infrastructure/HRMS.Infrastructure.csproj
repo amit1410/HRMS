@@ -24,6 +24,8 @@
     <!-- Pinned to the version Microsoft.AspNetCore.Authentication.JwtBearer 10.0.11 resolves, so the
          library that signs tokens here is the same one the API validates them with. -->
     <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.22.0" />
+    <!-- Pin the transitive PKCS dependency to the patched .NET 10 line. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
   </ItemGroup>
 
   <ItemGroup>

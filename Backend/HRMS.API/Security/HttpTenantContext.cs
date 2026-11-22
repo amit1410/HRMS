@@ -14,6 +14,7 @@ public class HttpTenantContext : ITenantExecutionContext
 {
     private readonly IHttpContextAccessor _httpContextAccessor;
     private Guid? _executionTenantId;
+    private Guid? _executionUserId;
 
     public HttpTenantContext(IHttpContextAccessor httpContextAccessor)
     {
@@ -22,11 +23,22 @@ public class HttpTenantContext : ITenantExecutionContext
 
     public Guid? TenantId => _executionTenantId ?? ReadGuidClaim(HrmsClaimTypes.TenantId);
 
-    public Guid? UserId => ReadGuidClaim(HrmsClaimTypes.UserId);
+    public Guid? UserId => _executionUserId ?? ReadGuidClaim(HrmsClaimTypes.UserId);
 
     public bool HasTenant => TenantId.HasValue;
 
-    public void Use(Guid tenantId) => _executionTenantId = tenantId;
+    public void Use(Guid tenantId)
+    {
+        _executionTenantId = tenantId;
+        _executionUserId = null;
+    }
+
+    public void Use(Guid tenantId, Guid userId)
+    {
+        if (userId == Guid.Empty) throw new ArgumentException("A worker account is required.", nameof(userId));
+        _executionTenantId = tenantId;
+        _executionUserId = userId;
+    }
 
     private Guid? ReadGuidClaim(string claimType)
     {

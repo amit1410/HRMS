@@ -9,7 +9,11 @@ namespace HRMS.Application.Abstractions;
 public interface IEmployeeImportPersistenceService
 {
     Task<Result<EmployeeImportOperation>> BeginPreparationAsync(string workbookSha256, string confirmationTokenHash, int totalRows, Guid preparationLeaseId, string? fileName = null, CancellationToken cancellationToken = default);
-    Task<Result<EmployeeImportOperation>> ResumePreparationAsync(string workbookSha256, string confirmationTokenHash, Guid preparationLeaseId, CancellationToken cancellationToken = default);
+    Task<Result<EmployeeImportOperation>> BeginPreparationAsync(string workbookSha256, string confirmationTokenHash, int totalRows, Guid preparationLeaseId, string? fileName, EmployeeImportMode importMode, CancellationToken cancellationToken = default,
+        DateTime? validationStartedAt = null, IReadOnlyDictionary<int, Guid>? upsertTargets = null);
+    Task<Result<EmployeeImportOperation?>> FindByWorkbookHashAsync(string workbookSha256, CancellationToken cancellationToken = default);
+    Task<Result<EmployeeImportOperation>> ResumePreparationAsync(string workbookSha256, string confirmationTokenHash, Guid preparationLeaseId, CancellationToken cancellationToken = default,
+        EmployeeImportMode importMode = EmployeeImportMode.CreateOnly);
     Task<Result<EmployeeImportOperation>> CompletePreparationAsync(Guid operationId, Guid preparationLeaseId, string? sanitizedSummary = null, CancellationToken cancellationToken = default);
     Task<Result<EmployeeImportOperation>> ReleasePreparationLeaseAsync(Guid operationId, Guid preparationLeaseId, CancellationToken cancellationToken = default);
     Task<Result<EmployeeImportOperation>> GetAsync(Guid operationId, CancellationToken cancellationToken = default);

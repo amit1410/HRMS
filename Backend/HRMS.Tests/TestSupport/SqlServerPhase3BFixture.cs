@@ -35,7 +35,7 @@ public sealed class SqlServerPhase3BFixture : IAsyncLifetime
     public SqlServerAcceptanceRun? Run { get; private set; }
     public string SyntheticPassword => $"P3B-{Run?.RunId ?? "uninitialized"}-LocalOnly!";
 
-    public async Task InitializeAsync()
+    public async ValueTask InitializeAsync()
     {
         Run = SqlServerAcceptanceRun.FromEnvironment();
         if (Run is null) return;
@@ -45,7 +45,7 @@ public sealed class SqlServerPhase3BFixture : IAsyncLifetime
         await SeedAsync(1, TenantB, "tenant-b.localhost");
     }
 
-    public async Task DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         foreach (var context in _serviceContexts)
             await context.DisposeAsync();

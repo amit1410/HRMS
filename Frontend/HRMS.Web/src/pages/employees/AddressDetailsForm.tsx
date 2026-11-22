@@ -161,7 +161,7 @@ export function AddressDetailsForm({ employeeId, onSaved }: AddressDetailsFormPr
 
   if (!addresses.data && addresses.isLoading) {
     return (
-      <Card className="form-card employee-detail-form-card">
+      <Card className="form-card employee-detail-form-card employee-personal-form-card employee-address-form-card">
         <div className="table-loading">
           <Spinner label="Loading address details…" />
         </div>
@@ -171,7 +171,7 @@ export function AddressDetailsForm({ employeeId, onSaved }: AddressDetailsFormPr
 
   if (addresses.error && !addresses.data) {
     return (
-      <Card className="form-card employee-detail-form-card">
+      <Card className="form-card employee-detail-form-card employee-personal-form-card employee-address-form-card">
         <ErrorState error={addresses.error} onRetry={addresses.refetch} />
       </Card>
     )
@@ -180,7 +180,7 @@ export function AddressDetailsForm({ employeeId, onSaved }: AddressDetailsFormPr
   const countryOptions: SelectOption[] = [{ value: '', label: '— None —' }, ...(countries.data?.options ?? [])]
 
   return (
-    <Card className="form-card employee-detail-form-card">
+    <Card className="form-card employee-detail-form-card employee-personal-form-card employee-address-form-card">
       {error && <Notice tone="error">{error.message}</Notice>}
       {success && <Notice tone="success">{success}</Notice>}
 
@@ -228,7 +228,7 @@ export function AddressDetailsForm({ employeeId, onSaved }: AddressDetailsFormPr
           <Notice tone="info">Permanent Address is kept the same as Current Address.</Notice>
         )}
 
-        <div className="form-actions">
+        <div className="form-actions employee-form-actions">
           <button type="submit" className="button button-primary" disabled={saving}>
             {saving ? <Spinner size={14} label="Saving…" /> : hasSaved ? 'UPDATE' : 'SAVE'}
           </button>
@@ -275,6 +275,7 @@ function AddressPartBlock({
   return (
     <fieldset className="form-section">
       <legend>{legend}</legend>
+      <div className="employee-subsection-title">{isCurrent ? 'Primary residence' : 'Permanent residence'}<span>{isCurrent ? 'Where you currently live and receive correspondence' : 'Long-term address for official records'}</span></div>
       <div className="form-grid">
         <TextField
           id={`${prefix}-addressLine1`}

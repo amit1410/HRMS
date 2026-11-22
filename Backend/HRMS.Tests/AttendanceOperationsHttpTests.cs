@@ -44,7 +44,7 @@ public sealed class AttendanceOperationsHttpTests : IClassFixture<HrmsApiFactory
         await SeedDayAsync(outside.Host, outside.TenantId, outside.EmployeeId, new DateOnly(2026, 9, 20));
 
         var response = await scenario.ManagerClient.GetFromJsonAsync<ApiResponse<PagedResult<AttendanceOperationalExceptionDto>>>(
-            "/api/attendance/operations/exceptions?page=1&pageSize=100", JsonOptions);
+            "/api/attendance/operations/exceptions?fromDate=2026-09-20&toDate=2026-09-20&page=1&pageSize=100", JsonOptions);
 
         Assert.NotNull(response?.Data);
         Assert.Contains(response!.Data!.Items, item => item.EmployeeId == team.EmployeeId);

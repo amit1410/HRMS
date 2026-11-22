@@ -230,6 +230,8 @@ public sealed class EmployeeImportRecoveryService(
         var operation = await db.EmployeeImportOperations.IgnoreQueryFilters().AsNoTracking()
             .SingleOrDefaultAsync(x => x.TenantId == expectedTenantId && x.Id == operationId, cancellationToken);
         if (operation is null) return (Blocked(operationId, expectedTenantId, "operation_not_found_for_tenant"), []);
+        if (operation.ImportMode != EmployeeImportMode.CreateOnly)
+            return (Blocked(operationId, expectedTenantId, "operation_mode_unsupported"), []);
         var now = clock.GetUtcNow().UtcDateTime;
         if (operation.State != EmployeeImportOperationState.Processing) blockers.Add("operation_state_invalid");
         if (operation.ClaimLeaseExpiresAtUtc is null ||

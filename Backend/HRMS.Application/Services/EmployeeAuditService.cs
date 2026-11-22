@@ -150,7 +150,7 @@ public class EmployeeAuditService : IEmployeeAuditService
         {
             await _db.SaveChangesAsync(cancellationToken);
         }
-        catch (DbUpdateException ex)
+        catch (DbUpdateException ex) when (importBatchId is null || _db.CurrentTransaction is null)
         {
             _logger.LogError(ex,
                 "Failed to write audit log entry for employee {EmployeeId}, module {Module}.",

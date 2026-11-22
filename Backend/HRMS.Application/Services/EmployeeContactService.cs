@@ -44,7 +44,7 @@ public class EmployeeContactService : IEmployeeContactService
     }
 
     public async Task<Result<EmployeeContactDto>> UpsertAsync(
-        Guid employeeId, EmployeeContactRequest request, CancellationToken cancellationToken = default)
+        Guid employeeId, EmployeeContactRequest request, CancellationToken cancellationToken = default, bool preserveLegacyPhone = true)
     {
         if (_tenantContext.TenantId is not Guid tenantId)
         {
@@ -73,7 +73,7 @@ public class EmployeeContactService : IEmployeeContactService
         // (notably Address) creates the row without supplying contact fields. Once the row exists, an
         // explicit null remains a valid way for the Contact section to clear an optional official phone.
         var officialPhone = Normalize(request.OfficialPhone);
-        if (existing is null)
+        if (existing is null && preserveLegacyPhone)
         {
             officialPhone ??= Normalize(employee.Phone);
         }

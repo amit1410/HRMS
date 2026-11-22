@@ -45,7 +45,7 @@ public sealed class SqlServerLeaveRequestConcurrencyFixture : IAsyncLifetime
     public Guid EmploymentB { get; } = Guid.Parse("60000000-0000-0000-0000-000000000102");
     public Guid EmploymentC { get; } = Guid.Parse("60000000-0000-0000-0000-000000000201");
 
-    public async Task InitializeAsync()
+    public async ValueTask InitializeAsync()
     {
         if (!IsConfigured) return;
         BaseConnection = SqlServerAcceptanceRun.CreateBaseConnectionFromEnvironment()
@@ -58,7 +58,7 @@ public sealed class SqlServerLeaveRequestConcurrencyFixture : IAsyncLifetime
         await SeedAsync();
     }
 
-    public async Task DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         if (!IsConfigured || string.IsNullOrEmpty(DatabaseName)) return;
         ValidateOwnedName(DatabaseName);

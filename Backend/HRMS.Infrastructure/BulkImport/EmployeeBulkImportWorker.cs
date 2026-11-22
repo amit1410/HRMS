@@ -26,8 +26,23 @@ public sealed class EmployeeBulkImportWorker(
         string.Equals(_options.TargetTenantCode, tenantCode, StringComparison.Ordinal)
         && _options.TargetOperationId == operationId;
 
+    /// <summary>Exposes only non-secret startup facts for test-host diagnostics.</summary>
+    public WorkerStartupDiagnostics StartupDiagnostics => new(
+        _options.Enabled,
+        _options.PollIntervalSeconds,
+        !string.IsNullOrWhiteSpace(_options.TargetTenantCode),
+        _options.TargetOperationId.HasValue);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        logger.LogWarning("EmployeeImportF1Checkpoint=worker_service_started");
+        var diagnostics = StartupDiagnostics;
+        logger.LogWarning(
+            "EmployeeImportF1Checkpoint=worker_options_effective; Enabled={Enabled}; PollIntervalSeconds={PollIntervalSeconds}; TargetTenantConfigured={TargetTenantConfigured}; TargetOperationConfigured={TargetOperationConfigured}",
+            diagnostics.Enabled,
+            diagnostics.PollIntervalSeconds,
+            diagnostics.TargetTenantConfigured,
+            diagnostics.TargetOperationConfigured);
         if (!_options.Enabled)
         {
             logger.LogInformation("Employee bulk import worker is disabled.");
@@ -40,6 +55,7 @@ public sealed class EmployeeBulkImportWorker(
             var foundWork = false;
             try
             {
+                logger.LogWarning("EmployeeImportF1Checkpoint=worker_poll_executed");
                 foundWork = await ProcessTenantsAsync(stoppingToken);
                 delay = TimeSpan.FromSeconds(_options.PollIntervalSeconds);
             }
@@ -70,6 +86,8 @@ public sealed class EmployeeBulkImportWorker(
                 .ToListAsync(cancellationToken);
         }
 
+        logger.LogWarning("EmployeeImportF1Checkpoint=worker_tenant_discovery_completed; MatchCount={MatchCount}", tenants.Count);
+
         if (tenants.Count != 1)
         {
             logger.LogWarning("Employee import target tenant {TenantCode} resolved to {MatchCount} active catalog rows; no operation was claimed.",
@@ -79,11 +97,13 @@ public sealed class EmployeeBulkImportWorker(
 
         cancellationToken.ThrowIfCancellationRequested();
         var shard = tenants[0];
+        logger.LogWarning("EmployeeImportF1Checkpoint=worker_database_resolved");
         await using var scope = scopes.CreateAsyncScope();
         scope.ServiceProvider.GetRequiredService<IShardContext>().Use(shard);
         scope.ServiceProvider.GetRequiredService<ITenantExecutionContext>().Use(shard.TenantId);
         try
         {
+            logger.LogWarning("EmployeeImportF1Checkpoint=queued_operation_discovery_started");
             return await scope.ServiceProvider.GetRequiredService<IEmployeeBulkImportExecutionService>()
                 .ProcessQueuedOperationAsync(targetOperationId, cancellationToken);
         }
@@ -98,3 +118,9 @@ public sealed class EmployeeBulkImportWorker(
     internal static IQueryable<Tenant> SelectTargetTenants(IQueryable<Tenant> tenants, string targetTenantCode) =>
         tenants.Where(x => x.Status == TenantStatus.Active && x.TenantCode == targetTenantCode);
 }
+
+public sealed record WorkerStartupDiagnostics(
+    bool Enabled,
+    int PollIntervalSeconds,
+    bool TargetTenantConfigured,
+    bool TargetOperationConfigured);

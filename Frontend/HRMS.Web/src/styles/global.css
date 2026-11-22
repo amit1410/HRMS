@@ -328,6 +328,44 @@ a:hover {
 
 .employee-detail-form-card { max-width: 88rem; }
 .employee-personal-form-card { width:min(100%,72rem); max-width:72rem; margin-inline:auto; }
+.employee-contact-form-card { width:min(100%,72rem); max-width:72rem; margin-inline:auto; }
+.employee-contact-form-card .form-section { margin:0 0 var(--space-4); }
+.employee-contact-form-card .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--space-4); }
+.employee-contact-form-card .field { min-width:0; }
+.employee-contact-form-card .form-section legend::after { content:none; }
+.employee-contact-form-card .form-actions { margin-top:var(--space-4); }
+.employee-address-form-card { width:min(100%,72rem); max-width:72rem; margin-inline:auto; }
+.employee-address-form-card .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--space-4); }
+.employee-address-form-card .form-section { margin:0 0 var(--space-4); }
+.employee-address-form-card .same-as-row { margin:0 0 var(--space-4); padding:var(--space-3); border-radius:var(--radius-sm); background:var(--color-surface-subtle); }
+.employee-address-form-card .same-as-row .field { margin:0; }
+.employee-family-form-card { width:min(100%,72rem); max-width:72rem; margin-inline:auto; }
+.employee-family-form-card .form-section { margin:0 0 var(--space-4); }
+.employee-family-form-card .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--space-4); }
+.employee-family-form-card .family-editor { margin-top:var(--space-5); padding-top:var(--space-5); border-top:1px solid var(--color-border); }
+.family-section-heading { margin-bottom:var(--space-5); }
+.family-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-4); }
+.family-card { display:flex; min-width:0; flex-direction:column; padding:var(--space-5); box-shadow:0 2px 12px rgba(15,35,65,.04); }
+.family-card-heading { display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); }
+.family-card-state { color:var(--color-text-subtle); font-size:var(--text-xs); }
+.family-card h3 { margin:var(--space-3) 0 var(--space-1); color:var(--color-text); }
+.family-card p { margin:.25rem 0; }
+.family-card-actions { justify-content:flex-end; margin-top:auto; padding-top:var(--space-4); }
+.employee-bank-form-card { width:min(100%,72rem); max-width:72rem; margin-inline:auto; }
+.employee-bank-form-card .bank-list { gap:var(--space-3); }
+.employee-bank-form-card .bank-row { padding:var(--space-4) var(--space-5); box-shadow:0 2px 12px rgba(15,35,65,.04); }
+.employee-bank-form-card .bank-row-actions { flex-wrap:wrap; justify-content:flex-end; }
+.employee-bank-form-card .bank-editor { margin-top:var(--space-5); padding-top:var(--space-5); border-top:1px solid var(--color-border); }
+.employee-bank-form-card .bank-editor .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--space-4); }
+.employee-previous-employment-form-card { width:min(100%,72rem); max-width:72rem; margin-inline:auto; }
+.previous-employment-heading { margin-bottom:var(--space-5); }
+.employee-previous-employment-form-card .previous-employment-editor { margin-top:var(--space-5); padding-top:var(--space-5); border-top:1px solid var(--color-border); }
+.employee-previous-employment-form-card .previous-employment-editor .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--space-4); }
+.previous-employment-timeline { grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-4); }
+.previous-employment-card { display:flex; min-width:0; flex-direction:column; padding:var(--space-5); box-shadow:0 2px 12px rgba(15,35,65,.04); }
+.previous-employment-card-heading { display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); color:var(--color-text-subtle); font-size:var(--text-xs); }
+.previous-employment-card h3 { color:var(--color-text); }
+.previous-employment-card-actions { display:flex; justify-content:flex-end; margin-top:auto; padding-top:var(--space-4); }
 .employee-detail-form-card .form-section { margin:0 0 var(--space-4); padding:var(--space-5); border:1px solid var(--color-border); border-radius:var(--radius-md); background:var(--color-surface); box-shadow:0 2px 12px rgba(15,35,65,.04); }
 .employee-detail-form-card .form-section legend { margin-bottom:var(--space-1); font-size:var(--text-base); color:var(--color-text); letter-spacing:0; text-transform:none; }
 .employee-personal-form-card .form-section legend::after { content:'Basic personal information and identifiers'; display:block; margin-top:.25rem; color:var(--color-text-subtle); font-size:var(--text-sm); font-weight:var(--weight-regular); letter-spacing:0; text-transform:none; }
@@ -409,6 +447,11 @@ a:hover {
 @media (max-width: 520px) { .my-profile-header { align-items: flex-start; flex-wrap: wrap; } .my-profile-header .badge { margin-left: 0; } .profile-fields { grid-template-columns: 1fr; } }
 @media (max-width: 900px) { .employee-detail-form-card .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width: 560px) { .employee-detail-form-card { width:100%; } .employee-detail-form-card .form-grid { grid-template-columns:1fr; } .employee-form-actions { position:static; margin:var(--space-4) 0 0; padding:var(--space-4) 0 0; } .unsaved-indicator { order:-1; width:100%; margin:0 0 var(--space-2); } }
+@media (max-width: 560px) { .employee-contact-form-card { width:100%; } .employee-contact-form-card .form-grid { grid-template-columns:1fr; } }
+@media (max-width: 900px) { .employee-family-form-card .form-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .family-grid { grid-template-columns:1fr; } }
+@media (max-width: 900px) { .previous-employment-timeline { grid-template-columns:1fr; } }
+@media (max-width: 560px) { .employee-address-form-card,.employee-family-form-card { width:100%; } .employee-address-form-card .form-grid,.employee-family-form-card .form-grid { grid-template-columns:1fr; } .family-section-heading { align-items:flex-start; flex-direction:column; } .family-section-heading .button { width:100%; } }
+@media (max-width: 560px) { .employee-bank-form-card,.employee-previous-employment-form-card { width:100%; } .employee-bank-form-card .bank-editor .form-grid,.employee-previous-employment-form-card .previous-employment-editor .form-grid { grid-template-columns:1fr; } .previous-employment-heading { align-items:flex-start; flex-direction:column; } .previous-employment-heading .button { width:100%; } .employee-bank-form-card .bank-row { flex-direction:column; } .employee-bank-form-card .bank-row-actions { width:100%; justify-content:flex-start; } }
 
 /* My Profile: read-only employee self-service dashboard. */
 .my-profile-page { display:grid; gap:1.15rem; max-width:88rem; }

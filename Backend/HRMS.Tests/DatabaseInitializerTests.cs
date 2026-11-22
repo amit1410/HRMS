@@ -30,7 +30,7 @@ public class DatabaseInitializerTests : IDisposable
     public void Development_configuration_disables_database_startup_mutation()
     {
         var configuration = new ConfigurationBuilder()
-            .SetBasePath(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../HRMS.API")))
+            .SetBasePath(Path.Combine(AppContext.BaseDirectory, "DevelopmentConfiguration"))
             .AddJsonFile("appsettings.json")
             .AddJsonFile("appsettings.Development.json")
             .Build();

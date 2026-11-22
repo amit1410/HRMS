@@ -135,7 +135,7 @@ export function ContactDetailsForm({ employeeId, onSaved }: ContactDetailsFormPr
 
   if (!query.data && !noContactYet && query.isLoading) {
     return (
-      <Card className="form-card employee-detail-form-card">
+      <Card className="form-card employee-detail-form-card employee-personal-form-card employee-contact-form-card">
         <div className="table-loading">
           <Spinner label="Loading contact details…" />
         </div>
@@ -145,20 +145,21 @@ export function ContactDetailsForm({ employeeId, onSaved }: ContactDetailsFormPr
 
   if (!query.data && !noContactYet && query.error) {
     return (
-      <Card className="form-card employee-detail-form-card">
+      <Card className="form-card employee-detail-form-card employee-personal-form-card employee-contact-form-card">
         <ErrorState error={query.error} onRetry={query.refetch} />
       </Card>
     )
   }
 
   return (
-    <Card className="form-card employee-detail-form-card">
+    <Card className="form-card employee-detail-form-card employee-personal-form-card employee-contact-form-card">
       {error && !hasFieldErrors(error) && <Notice tone="error">{error.message}</Notice>}
       {success && <Notice tone="success">{success}</Notice>}
 
       <form onSubmit={submit} noValidate>
         <fieldset className="form-section">
-          <legend>Contact Details</legend>
+          <legend>Primary contact</legend>
+          <div className="employee-subsection-title">Work contact<span>Official contact details used for workplace communication</span></div>
           <div className="form-grid">
             <TextField
               id="officialEmail"
@@ -180,6 +181,13 @@ export function ContactDetailsForm({ employeeId, onSaved }: ContactDetailsFormPr
               autoComplete="tel"
               error={fieldError('officialPhone')}
             />
+          </div>
+        </fieldset>
+
+        <fieldset className="form-section">
+          <legend>Alternate contact</legend>
+          <div className="employee-subsection-title">Personal contact<span>Optional personal and alternate contact details</span></div>
+          <div className="form-grid">
             <TextField
               id="personalPhone"
               label="Alternate Mobile Number"
@@ -215,7 +223,7 @@ export function ContactDetailsForm({ employeeId, onSaved }: ContactDetailsFormPr
           </div>
         </fieldset>
 
-        <div className="form-actions">
+        <div className="form-actions employee-form-actions">
           <button type="submit" className="button button-primary" disabled={saving}>
             {saving ? <Spinner size={14} label="Saving…" /> : hasSaved ? 'UPDATE' : 'SAVE'}
           </button>

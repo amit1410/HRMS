@@ -217,7 +217,7 @@ export function BankDetailsForm({ employeeId, onSaved }: BankDetailsFormProps) {
 
   if (records.error && !records.data) {
     return (
-      <Card className="form-card employee-detail-form-card">
+      <Card className="form-card employee-detail-form-card employee-personal-form-card employee-bank-form-card">
         <ErrorState error={records.error} onRetry={records.refetch} />
       </Card>
     )
@@ -225,7 +225,7 @@ export function BankDetailsForm({ employeeId, onSaved }: BankDetailsFormProps) {
 
   return (
     <>
-      <Card className="form-card employee-detail-form-card">
+      <Card className="form-card employee-detail-form-card employee-personal-form-card employee-bank-form-card">
       {error && <Notice tone="error">{error.message}</Notice>}
       {success && <Notice tone="success">{success}</Notice>}
 
@@ -298,6 +298,7 @@ export function BankDetailsForm({ employeeId, onSaved }: BankDetailsFormProps) {
             <form className="bank-editor" onSubmit={submit} noValidate>
               <fieldset className="form-section">
                 <legend>{editor.record ? 'Edit Bank Account' : 'Add Bank Account'}</legend>
+                <div className="employee-subsection-title">Account information<span>Bank, account ownership, purpose, and status</span></div>
                 <div className="form-grid">
                   <SelectField
                     id="bankId"
@@ -382,7 +383,7 @@ export function BankDetailsForm({ employeeId, onSaved }: BankDetailsFormProps) {
                 </div>
               </fieldset>
 
-              <div className="form-actions">
+              <div className="form-actions employee-form-actions">
                 <button type="submit" className="button button-primary" disabled={saving}>
                   {saving ? <Spinner size={14} label="Saving…" /> : editor.record ? 'UPDATE' : 'SAVE'}
                 </button>

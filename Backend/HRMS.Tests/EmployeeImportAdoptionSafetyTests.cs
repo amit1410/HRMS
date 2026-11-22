@@ -5,6 +5,27 @@ namespace HRMS.Tests;
 public sealed class EmployeeImportAdoptionSafetyTests
 {
     [Fact]
+    public void Adopted_manifest_is_not_cleanup_eligible()
+    {
+        var manifest = new EmployeeImportAdoptionManifest(1, "AdoptedExistingEmpty", "run123456789",
+            "hrms-f1-run123456789-mysql-1", "hrms-f1-run123456789", "mysql",
+            ["hrms_ei1_run123456789_catalog", "hrms_ei1_run123456789_tenant", "hrms_ei1_run123456789_migrationdown"],
+            DateTimeOffset.UtcNow, null, "PreflightOnly");
+        var target = new EmployeeImportMySqlAcceptanceConfiguration(
+            "run123456789", "host", 3306, 3306,
+            "hrms_ei1_run123456789_catalog", "hrms_ei1_run123456789_tenant", "hrms_ei1_run123456789_migrationdown",
+            Path.GetFullPath("manifest.json"), Path.GetFullPath("result.json"), Path.GetFullPath("storage.json"),
+            0, "hrms-f1-run123456789", Path.GetFullPath("compose.yml"), null,
+            "Server=127.0.0.1;Port=3306;Database=mysql;User ID=hrms_f1_app;Pooling=false;SslMode=Disabled;AllowPublicKeyRetrieval=true",
+            null, null)
+        { DatabaseMode = EmployeeImportDatabaseMode.AdoptExistingEmpty, MySqlMode = EmployeeImportMySqlMode.ExistingLoopback };
+
+        manifest.Validate(target);
+        Assert.Equal("AdoptedExistingEmpty", manifest.OwnershipKind);
+        Assert.Equal("PreflightOnly", manifest.LifecycleState);
+    }
+
+    [Fact]
     public void Docker_identity_mismatch_fails_closed()
     {
         var observation = new DockerContainerObservation("p-mysql-1", "p", "mysql",

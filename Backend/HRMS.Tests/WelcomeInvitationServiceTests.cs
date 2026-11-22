@@ -25,7 +25,9 @@ public sealed class WelcomeInvitationServiceTests
         await SeedAsync(store, tenantId, [employee], [user], [new AccountEmployeeCurrentLink { LinkId = Guid.NewGuid(), TenantId = tenantId, EmployeeId = employee.Id, UserId = user.Id }], [invitation], [attempt]);
         await using var db = store.CreateContext(new TestTenantContext(tenantId));
 
-        var result = await Service(db, tenantId).ListAsync(new WelcomeInvitationQuery());
+        var result = await new WelcomeInvitationService(db, new TestTenantContext(tenantId), null!,
+            new FixedClock(new DateTimeOffset(attempt.RequestedAtUtc.AddDays(1))))
+            .ListAsync(new WelcomeInvitationQuery());
 
         Assert.True(result.Succeeded);
         var row = Assert.Single(result.Value!.Page.Items);

@@ -121,7 +121,8 @@ export const NAV_ITEMS: readonly NavItem[] = [
   {
     label: 'Employee Bulk Upload',
     to: '/employees/bulk-upload',
-    allPermissions: [Permissions.employee.import, Permissions.employee.create, Permissions.employeeSensitive.edit],
+    allPermissions: [Permissions.employee.import, Permissions.employeeSensitive.edit],
+    anyPermission: [Permissions.employee.create, Permissions.employee.edit],
     available: true,
     group: 'employee',
   },

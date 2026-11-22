@@ -12,10 +12,11 @@ public sealed class WelcomeInvitationWorkerTests
     {
         var messages = new List<string>();
         using var provider = new ServiceCollection().BuildServiceProvider();
-        var worker = new WelcomeInvitationWorker(provider.GetRequiredService<IServiceScopeFactory>(),
+        using var worker = new WelcomeInvitationWorker(provider.GetRequiredService<IServiceScopeFactory>(),
             new WelcomeInvitationOptions { Enabled = false, WorkerIntervalSeconds = 7 }, new RecordingLogger(messages));
 
         await worker.StartAsync(CancellationToken.None);
+        await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Contains(messages, x => x.Contains("Enabled=False") && x.Contains("ProcessingIntervalSeconds=7"));
         Assert.DoesNotContain(messages, x => x.Contains("cycle started"));

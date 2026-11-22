@@ -40,6 +40,8 @@ public static class DependencyInjection
         services.AddScoped<IEmployeeService, EmployeeService>();
         services.AddScoped<IEmployeeBulkUploadTemplateService, EmployeeBulkUploadTemplateService>();
         services.AddScoped<IEmployeeBulkUploadValidationService, EmployeeBulkUploadValidationService>();
+        services.AddScoped<IEmployeeBulkChildImportService, EmployeeBulkChildImportService>();
+        services.AddScoped<EmployeeBulkUpdateService>();
         services.AddScoped<IEmployeeImportPersistenceService, EmployeeImportPersistenceService>();
         services.AddScoped<IEmployeeImportRecoveryService, EmployeeImportRecoveryService>();
         services.AddScoped<IEmployeeBulkImportExecutionService, EmployeeBulkImportExecutionService>();

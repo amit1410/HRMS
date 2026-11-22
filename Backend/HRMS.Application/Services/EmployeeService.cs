@@ -570,7 +570,8 @@ public class EmployeeService : IEmployeeService
         Guid id,
         EmployeePersonalDetailsRequest request,
         CancellationToken cancellationToken = default,
-        bool canEditSensitive = true)
+        bool canEditSensitive = true,
+        bool replaceOptionalIdentifiers = false)
     {
         if (_tenantContext.TenantId is not Guid tenantId)
         {
@@ -600,7 +601,7 @@ public class EmployeeService : IEmployeeService
         request.JobStatus = requiredFields.JobStatus;
         request.AadhaarNumber = requiredFields.AadhaarNumber;
         request.PanNumber = requiredFields.PanNumber;
-        ApplyPersonalDetails(employee, request, preserveSensitive: true, canEditSensitive: canEditSensitive);
+        ApplyPersonalDetails(employee, request, preserveSensitive: !replaceOptionalIdentifiers, canEditSensitive: canEditSensitive);
 
         await _db.SaveChangesAsync(cancellationToken);
 

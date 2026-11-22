@@ -5,6 +5,6 @@ public interface IEmployeeImportWorkerExecutionContext : ICurrentAuthorizationCo
 {
     Guid? UserId { get; }
     bool IsActive { get; }
-    void Activate(Guid initiatingUserId);
+    void Activate(Guid initiatingUserId, bool canChangeEmployment = false);
     void Deactivate();
 }

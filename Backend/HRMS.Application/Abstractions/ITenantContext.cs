@@ -22,4 +22,7 @@ public interface ITenantContext
 public interface ITenantExecutionContext : ITenantContext
 {
     void Use(Guid tenantId);
+
+    /// <summary>Sets the tenant and trusted initiating account for a non-HTTP unit of work.</summary>
+    void Use(Guid tenantId, Guid userId) => Use(tenantId);
 }

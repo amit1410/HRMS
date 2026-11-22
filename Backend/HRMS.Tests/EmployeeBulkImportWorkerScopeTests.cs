@@ -5,6 +5,7 @@ using HRMS.Infrastructure.BulkImport;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using HRMS.Tests.TestSupport;
 
 namespace HRMS.Tests;
 
@@ -56,6 +57,54 @@ public sealed class EmployeeBulkImportWorkerScopeTests
         var target = Assert.Single(selected);
         Assert.Equal("WEB1", target.TenantCode);
         Assert.Equal(TenantStatus.Active, target.Status);
+    }
+
+    [Fact]
+    public void F1_synthetic_tenant_code_is_canonical_across_worker_targeting()
+    {
+        var tenantId = Guid.Parse("01234567-89ab-cdef-0123-456789abcdef");
+        var canonicalCode = EmployeeImportF1TenantIdentity.TenantCode(tenantId);
+        var operationId = Guid.NewGuid();
+
+        Assert.Equal("F10123456789", canonicalCode);
+        Assert.Null(new EmployeeBulkImportWorkerOptions
+        {
+            Enabled = true,
+            PollIntervalSeconds = 1,
+            TargetTenantCode = canonicalCode,
+            TargetOperationId = operationId
+        }.Validate());
+
+        var selected = EmployeeBulkImportWorker.SelectTargetTenants(new[]
+        {
+            new Tenant { Id = tenantId, TenantCode = canonicalCode, Status = TenantStatus.Active },
+            new Tenant { Id = Guid.NewGuid(), TenantCode = canonicalCode, Status = TenantStatus.Suspended },
+            new Tenant { Id = Guid.NewGuid(), TenantCode = "F1OTHER1234", Status = TenantStatus.Active }
+        }.AsQueryable(), canonicalCode).ToArray();
+
+        var target = Assert.Single(selected);
+        Assert.Equal(tenantId, target.Id);
+        Assert.Equal(canonicalCode, target.TenantCode);
+    }
+
+    [Fact]
+    public void Startup_diagnostics_expose_only_sanitized_effective_options()
+    {
+        var operationId = Guid.NewGuid();
+        using var worker = new EmployeeBulkImportWorker(
+            new CountingScopeFactory(),
+            Options.Create(new EmployeeBulkImportWorkerOptions
+            {
+                Enabled = true,
+                PollIntervalSeconds = 1,
+                TargetTenantCode = "WEB1",
+                TargetOperationId = operationId
+            }),
+            NullLogger<EmployeeBulkImportWorker>.Instance);
+
+        Assert.Equal(new WorkerStartupDiagnostics(true, 1, true, true), worker.StartupDiagnostics);
+        Assert.True(worker.IsConfiguredFor("WEB1", operationId));
+        Assert.False(worker.IsConfiguredFor("WEB2", operationId));
     }
 
     [Fact]

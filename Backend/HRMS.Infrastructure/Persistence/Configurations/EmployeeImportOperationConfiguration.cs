@@ -1,4 +1,5 @@
 using HRMS.Domain.Entities;
+using HRMS.Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -12,6 +13,7 @@ public sealed class EmployeeImportOperationConfiguration : IEntityTypeConfigurat
         builder.HasKey(x => x.Id);
         builder.Property(x => x.TenantId).IsRequired();
         builder.Property(x => x.ImportBatchId).IsRequired();
+        builder.Property(x => x.ImportMode).HasConversion<int>().HasDefaultValue(EmployeeImportMode.CreateOnly).IsRequired();
         builder.Property(x => x.WorkbookSha256).IsRequired().HasMaxLength(64).IsUnicode(false);
         builder.Property(x => x.ConfirmationTokenHash).IsRequired().HasMaxLength(64).IsUnicode(false);
         builder.Property(x => x.State).HasConversion<int>().IsRequired();

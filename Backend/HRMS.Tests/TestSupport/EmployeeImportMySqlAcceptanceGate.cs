@@ -60,13 +60,15 @@ public sealed record EmployeeImportMySqlAcceptanceConfiguration(
              !string.Equals(adoptionApproval, "true", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("AdoptExistingEmpty requires separate explicit approval HRMS_EMPLOYEE_IMPORT_F1_APPROVE_ADOPTION=true.");
 
-        foreach (var approval in new[]
-                 {
-                     "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_CONNECTION",
-                     "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_CREATE",
-                     "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_MIGRATION",
-                     "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_WORKER"
-                 })
+        var approvals = new List<string>
+        {
+            "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_CONNECTION",
+            "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_MIGRATION",
+            "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_WORKER"
+        };
+        if (mode == EmployeeImportDatabaseMode.CreateNew)
+            approvals.Add("HRMS_EMPLOYEE_IMPORT_F1_APPROVE_CREATE");
+        foreach (var approval in approvals)
             RequireApproval(values, approval);
 
         var runId = Required(values, "HRMS_EMPLOYEE_IMPORT_F1_RUN_ID");
@@ -133,12 +135,14 @@ public sealed record EmployeeImportMySqlAcceptanceConfiguration(
             ValidateAdministratorConnection(connection, port);
             if (!string.IsNullOrWhiteSpace(loginPath) && !string.IsNullOrWhiteSpace(connection.Password))
                 throw new InvalidOperationException("Interactive F1 credential mode requires a password-free administrator descriptor.");
+            if (!string.IsNullOrWhiteSpace(loginPath) && !string.Equals(connection.UserID, "f1_admin", StringComparison.Ordinal))
+                throw new InvalidOperationException("The approved F1 login path and .NET administrator descriptor must both use f1_admin.");
         }
         MySqlConnectionStringBuilder applicationConnection;
         try { applicationConnection = new MySqlConnectionStringBuilder(applicationConnectionString); }
         catch (ArgumentException) { throw new InvalidOperationException("The isolated application MySQL connection configuration is malformed."); }
-        if (!string.Equals(applicationConnection.Server, "127.0.0.1", StringComparison.Ordinal) || applicationConnection.Port != (uint)port || applicationConnection.Pooling)
-            throw new InvalidOperationException("The isolated application MySQL connection must target the approved loopback endpoint with pooling disabled.");
+        if (!string.Equals(applicationConnection.Server, "127.0.0.1", StringComparison.Ordinal) || applicationConnection.Port != (uint)port || applicationConnection.Pooling || applicationConnection.SslMode != MySqlSslMode.Disabled || !applicationConnection.AllowPublicKeyRetrieval)
+            throw new InvalidOperationException("The isolated application MySQL connection must target the approved loopback endpoint, disable pooling, set SslMode=Disabled, and enable AllowPublicKeyRetrieval.");
         if (!string.IsNullOrEmpty(applicationConnection.Database) && !string.Equals(applicationConnection.Database, "mysql", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The isolated application connection must select only the MySQL system database or no default database.");
         if (string.IsNullOrWhiteSpace(applicationConnection.UserID) || applicationConnection.UserID.Equals("root", StringComparison.OrdinalIgnoreCase) ||
@@ -209,6 +213,10 @@ public sealed record EmployeeImportMySqlAcceptanceConfiguration(
             throw new InvalidOperationException("The administrator connection must select only the MySQL system database or no default database.");
         if (connection.Pooling)
             throw new InvalidOperationException("Connection pooling must be disabled for disposable provider acceptance.");
+        if (connection.SslMode != MySqlSslMode.Disabled)
+            throw new InvalidOperationException("The administrator connection must explicitly disable TLS for the approved local MySQL endpoint.");
+        if (!connection.AllowPublicKeyRetrieval)
+            throw new InvalidOperationException("The administrator connection must explicitly enable AllowPublicKeyRetrieval for the approved local MySQL endpoint.");
         if (connection.UserID.Equals("hrms_f1_app", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The administrator connection cannot use the restricted application account.");
     }
@@ -272,16 +280,19 @@ public static class EmployeeImportMySqlAcceptanceEnvironment
     public const string ApproveFileSystemStorage = "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_FILESYSTEM_STORAGE";
     public const string MySqlMode = "HRMS_EMPLOYEE_IMPORT_F1_MYSQL_MODE";
     public const string ApproveExistingLoopback = "HRMS_EMPLOYEE_IMPORT_F1_APPROVE_EXISTING_LOOPBACK";
+    public const string AdminPasswordHandoff = "HRMS_EMPLOYEE_IMPORT_F1_ADMIN_PASSWORD_HANDOFF";
+    public const string ApplicationPasswordHandoff = "HRMS_EMPLOYEE_IMPORT_F1_APPLICATION_PASSWORD_HANDOFF";
 }
 
 public enum EmployeeImportDatabaseMode { CreateNew, AdoptExistingEmpty }
 public enum EmployeeImportStorageMode { S3, FileSystem }
 public enum EmployeeImportMySqlMode { Docker, ExistingLoopback }
 
-public sealed record EmployeeImportOwnedDatabase(string Name, bool Created, bool MigrationSucceeded, string OwnershipMarker);
+public sealed record EmployeeImportOwnedDatabase(string Name, string OwnershipKind, bool Created, bool MigrationSucceeded, string OwnershipMarker);
 
 public sealed record EmployeeImportMySqlOwnershipManifest(
     int SchemaVersion,
+    string OwnershipKind,
     string RunId,
     string ServerIdentity,
     int HostPort,
@@ -295,7 +306,8 @@ public sealed record EmployeeImportMySqlOwnershipManifest(
         IReadOnlyDictionary<string, string> observedDatabaseMarkers)
     {
         if (!deleteApproved) throw new InvalidOperationException("Explicit deletion approval is required.");
-        if (SchemaVersion != 1 || !string.Equals(RunId, approved.RunId, StringComparison.Ordinal) ||
+        if (SchemaVersion != 1 || !string.Equals(OwnershipKind, "OwnedByHarness", StringComparison.Ordinal) ||
+            !string.Equals(RunId, approved.RunId, StringComparison.Ordinal) ||
             !string.Equals(ServerIdentity, approved.ServerIdentity, StringComparison.Ordinal) || HostPort != approved.HostPort || ServerPort != approved.ServerPort)
             throw new InvalidOperationException("Manifest identity does not match the approved disposable target.");
         var exactNames = new HashSet<string>([approved.CatalogDatabase, approved.TenantDatabase, approved.MigrationDownDatabase], StringComparer.Ordinal);
@@ -306,7 +318,8 @@ public sealed record EmployeeImportMySqlOwnershipManifest(
         foreach (var database in Databases)
         {
             var expectedMarker = $"HRMS-EMPLOYEE-IMPORT-F1|{ServerIdentity}|{RunId}|{database.Name}";
-            if (!database.Created || !database.MigrationSucceeded || !string.Equals(database.OwnershipMarker, expectedMarker, StringComparison.Ordinal) ||
+            if (!string.Equals(database.OwnershipKind, "OwnedByHarness", StringComparison.Ordinal) ||
+                !database.Created || !database.MigrationSucceeded || !string.Equals(database.OwnershipMarker, expectedMarker, StringComparison.Ordinal) ||
                 !observedDatabaseMarkers.TryGetValue(database.Name, out var actualMarker) ||
                 !string.Equals(actualMarker, expectedMarker, StringComparison.Ordinal))
                 throw new InvalidOperationException("Cleanup refused because database ownership or successful migration could not be verified.");

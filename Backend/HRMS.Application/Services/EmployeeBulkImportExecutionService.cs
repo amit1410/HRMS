@@ -6,6 +6,7 @@ using System.Text;
 using HRMS.Application.Abstractions;
 using HRMS.Application.Common;
 using HRMS.Application.DTOs.Employees;
+using HRMS.Domain.Authorization;
 using HRMS.Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -20,33 +21,74 @@ public sealed class EmployeeBulkImportExecutionService(
     IEmployeeImportWorkbookStore workbookStore,
     IEmployeeService employees,
     IEmployeeImportWorkerExecutionContext workerIdentity,
-    ILogger<EmployeeBulkImportExecutionService>? logger = null) : IEmployeeBulkImportExecutionService
+    ILogger<EmployeeBulkImportExecutionService>? logger = null,
+    ITenantExecutionContext? executionTenant = null,
+    IEmployeeBulkChildImportService? childImport = null,
+    EmployeeBulkUpdateService? update = null,
+    ICurrentAuthorizationContext? authorization = null,
+    TimeProvider? clock = null,
+    IDatabaseTransientErrorClassifier? databaseErrors = null) : IEmployeeBulkImportExecutionService
 {
     private const int MaximumWorkbookBytes = IEmployeeBulkUploadValidationService.MaximumFileBytes;
+    private const int MaximumRowDatabaseRetries = 3;
 
-    public async Task<Result<EmployeeBulkImportPreparationDto>> PrepareAsync(Stream workbook, string? fileName, CancellationToken cancellationToken = default)
+    public Task<Result<EmployeeBulkImportPreparationDto>> PrepareAsync(Stream workbook, string? fileName, CancellationToken cancellationToken = default) =>
+        PrepareAsync(workbook, fileName, EmployeeImportMode.CreateOnly, cancellationToken);
+
+    public async Task<Result<EmployeeBulkImportPreparationDto>> PrepareAsync(Stream workbook, string? fileName, EmployeeImportMode importMode, CancellationToken cancellationToken = default)
     {
         if (!HasTenantUser()) return Result<EmployeeBulkImportPreparationDto>.Unauthorized("Authenticated tenant context is required.");
+        if (!Enum.IsDefined(importMode)) return Result<EmployeeBulkImportPreparationDto>.Invalid("importMode", "Import mode is not supported.");
+        if (!CanRequestMode(importMode))
+            return Result<EmployeeBulkImportPreparationDto>.Forbidden("The required employee import permissions are missing.");
         var bytes = await ReadBoundedAsync(workbook, cancellationToken);
         if (bytes is null) return Result<EmployeeBulkImportPreparationDto>.Invalid("file", "Workbook is empty or exceeds the 10 MB limit.");
+        var workbookHash = Convert.ToHexString(SHA256.HashData(bytes));
+        var existing = await persistence.FindByWorkbookHashAsync(workbookHash, cancellationToken);
+        if (!existing.Succeeded)
+            return Result<EmployeeBulkImportPreparationDto>.Failure(existing.Status, existing.Message, existing.Errors);
+        var operation = existing.Value;
+        if (operation is not null && (operation.ImportMode != importMode ||
+                operation.State is not (EmployeeImportOperationState.ArtifactPending or EmployeeImportOperationState.Prepared)))
+        {
+            return Result<EmployeeBulkImportPreparationDto>.Conflict(
+                "This workbook already has an active or accepted import operation.",
+                [new ValidationError("existingOperationId", operation.Id.ToString("D"))]);
+        }
+        var validationStartedAt = importMode != EmployeeImportMode.CreateOnly
+            ? (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime : (DateTime?)null;
+        IReadOnlyDictionary<int, Guid>? upsertTargets = null;
         int totalRows;
         {
-            var validationResult = await ValidateAsync(bytes, cancellationToken);
+            if (importMode == EmployeeImportMode.Upsert && operation is not null)
+                upsertTargets = await db.EmployeeImportRows.AsNoTracking()
+                    .Where(x => x.TenantId == tenant.TenantId && x.OperationId == operation.Id && x.PreparedTargetEmployeeId != null)
+                    .ToDictionaryAsync(x => x.ExcelRowNumber, x => x.PreparedTargetEmployeeId!.Value, cancellationToken);
+            var validationResult = await ValidateAsync(bytes, importMode, cancellationToken, upsertTargets);
             if (!validationResult.Succeeded) return Result<EmployeeBulkImportPreparationDto>.Failure(validationResult.Status, validationResult.Message, validationResult.Errors);
             var validated = validationResult.Value!;
-            if (validated.Preview.InvalidRows != 0 || validated.ValidatedRows.Count != validated.Preview.TotalRows)
+            if (validated.Preview.TotalRows == 0 || validated.Preview.InvalidRows != 0 || validated.ExecutableRowCount != validated.Preview.TotalRows)
                 return Result<EmployeeBulkImportPreparationDto>.Invalid("workbook", "The workbook has validation errors and cannot be prepared.");
             totalRows = validated.Preview.TotalRows;
+            if (importMode == EmployeeImportMode.UpdateOnly && operation is not null)
+            {
+                var savedTargets = await db.EmployeeImportRows.AsNoTracking()
+                    .Where(x => x.TenantId == tenant.TenantId && x.OperationId == operation.Id && x.PreparedTargetEmployeeId != null)
+                    .Select(x => new { x.ExcelRowNumber, x.PreparedTargetEmployeeId }).ToListAsync(cancellationToken);
+                if (savedTargets.Any(x => validated.UpdateRows?.GetValueOrDefault(x.ExcelRowNumber)?.EmployeeId != x.PreparedTargetEmployeeId))
+                    return Result<EmployeeBulkImportPreparationDto>.Conflict("An employee code identifies a different employee since preparation. Prepare a fresh workbook.");
+            }
+            if (importMode != EmployeeImportMode.CreateOnly && upsertTargets is null)
+                upsertTargets = validated.UpdateRows?.ToDictionary(x => x.Key, x => x.Value.EmployeeId) ?? [];
         }
 
         var confirmationToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        var workbookHash = Convert.ToHexString(SHA256.HashData(bytes));
         var tokenHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(confirmationToken)));
         var preparationLeaseId = Guid.NewGuid();
         var prepared = await persistence.BeginPreparationAsync(workbookHash, tokenHash, totalRows,
-            preparationLeaseId, fileName, cancellationToken);
+            preparationLeaseId, fileName, importMode, cancellationToken, validationStartedAt, upsertTargets);
         if (!prepared.Succeeded && prepared.Status == ResultStatus.Conflict)
-            prepared = await persistence.ResumePreparationAsync(workbookHash, tokenHash, preparationLeaseId, cancellationToken);
+            prepared = await persistence.ResumePreparationAsync(workbookHash, tokenHash, preparationLeaseId, cancellationToken, importMode);
         if (!prepared.Succeeded) return Result<EmployeeBulkImportPreparationDto>.Failure(prepared.Status, prepared.Message, prepared.Errors);
         var operationId = prepared.Value!.Id;
         var failurePhase = "availability-check";
@@ -92,7 +134,7 @@ public sealed class EmployeeBulkImportExecutionService(
                 "Workbook storage or verification failed. Retry preparation with the same workbook after service recovery.");
         }
         return Result<EmployeeBulkImportPreparationDto>.Success(new(operationId, confirmationToken, totalRows,
-            $"Prepared {totalRows} valid employee rows. Confirm using the original workbook and one-use token."));
+            $"Prepared {totalRows} valid employee rows. Confirm using the original workbook and one-use token.", importMode.ToString()));
     }
 
     public async Task<Result<EmployeeBulkImportAcceptedDto>> ConfirmAsync(Guid operationId, string confirmationToken, CancellationToken cancellationToken = default)
@@ -105,6 +147,10 @@ public sealed class EmployeeBulkImportExecutionService(
         var operation = operationResult.Value!;
         if (operation.InitiatedByUserId != tenant.UserId)
             return Result<EmployeeBulkImportAcceptedDto>.Forbidden("Only the user who prepared this import may confirm it.");
+        if (!Enum.IsDefined(operation.ImportMode))
+            return Result<EmployeeBulkImportAcceptedDto>.Invalid("importMode", "This import mode cannot be confirmed.");
+        if (!CanRequestMode(operation.ImportMode))
+            return Result<EmployeeBulkImportAcceptedDto>.Forbidden("The required employee import permissions are missing.");
         var tokenHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(confirmationToken)));
         if (!FixedTextEquals(operation.ConfirmationTokenHash, tokenHash))
             return Result<EmployeeBulkImportAcceptedDto>.Conflict("Import operation is already accepted or the confirmation claim is invalid.");
@@ -144,15 +190,26 @@ public sealed class EmployeeBulkImportExecutionService(
         var resultTotalRows = await rowQuery.CountAsync(cancellationToken);
         var resultTotalPages = (int)Math.Ceiling(resultTotalRows / (double)resultPageSize);
         var rowEntities = await rowQuery.Skip((resultPage - 1) * resultPageSize).Take(resultPageSize).ToListAsync(cancellationToken);
+        var hasUpdates = operation.ImportMode != EmployeeImportMode.CreateOnly;
+        var changedEmployees = hasUpdates
+            ? await db.EmployeeAuditLogs.AsNoTracking()
+                .Where(x => x.TenantId == operation.TenantId && x.ImportBatchId == operationId)
+                .Select(x => x.EmployeeId).Distinct().ToListAsync(cancellationToken)
+            : [];
+        var changes = changedEmployees.ToHashSet();
         var rows = rowEntities.Select(x => new EmployeeBulkImportRowResultDto(x.ExcelRowNumber, x.Status.ToString(), x.EmployeeCode,
-            x.ErrorCode, x.SanitizedErrorMessage)).ToList();
+            x.ErrorCode, x.SanitizedErrorMessage,
+            hasUpdates && x.Status == EmployeeImportRowStatus.Succeeded && x.EmployeeId is Guid id
+                ? operation.ImportMode == EmployeeImportMode.Upsert && x.PreparedTargetEmployeeId is null ? "Create"
+                    : changes.Contains(id) ? "Update" : "Unchanged"
+                : null)).ToList();
         var lastUpdatedAtUtc = new DateTime?[] { operation.PreparedAtUtc, operation.ConfirmedAtUtc, operation.StartedAtUtc, operation.CompletedAtUtc }
             .Concat(rowEntities.SelectMany(x => new[] { x.ProcessingStartedAtUtc, x.ProcessingCompletedAtUtc }))
             .Max()!.Value;
         return Result<EmployeeBulkImportStatusDto>.Success(new(operationId, operation.State.ToString(), operation.TotalRows,
             operation.SucceededRows, operation.FailedRows, operation.SkippedRows, operation.StartedAtUtc,
             operation.CompletedAtUtc, lastUpdatedAtUtc, operation.SanitizedSummary, rows,
-            resultPage, resultPageSize, resultTotalRows, resultTotalPages));
+            resultPage, resultPageSize, resultTotalRows, resultTotalPages, operation.ImportMode.ToString()));
     }
 
     public async Task<Result<EmployeeBulkImportHistoryDto>> GetHistoryAsync(int page, int pageSize, CancellationToken cancellationToken = default)
@@ -166,7 +223,7 @@ public sealed class EmployeeBulkImportExecutionService(
         var items = await query.OrderByDescending(x => x.PreparedAtUtc).ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new EmployeeBulkImportHistoryItemDto(x.Id, x.State.ToString(), x.TotalRows,
-                x.SucceededRows, x.FailedRows, x.SkippedRows, x.PreparedAtUtc, x.CompletedAtUtc, x.SanitizedSummary))
+                x.SucceededRows, x.FailedRows, x.SkippedRows, x.PreparedAtUtc, x.CompletedAtUtc, x.SanitizedSummary, x.ImportMode.ToString()))
             .ToListAsync(cancellationToken);
         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
         return Result<EmployeeBulkImportHistoryDto>.Success(new(items, page, pageSize, totalCount, totalPages));
@@ -193,18 +250,29 @@ public sealed class EmployeeBulkImportExecutionService(
     public async Task<bool> ProcessQueuedOperationAsync(Guid operationId, CancellationToken cancellationToken = default)
     {
         if (operationId == Guid.Empty || tenant.TenantId is not Guid tenantId || tenantId == Guid.Empty) return false;
+        logger?.LogWarning("EmployeeImportF1Checkpoint=operation_claim_attempted");
         var leaseId = Guid.NewGuid();
         var claim = await persistence.ClaimQueuedOperationAsync(operationId, leaseId, cancellationToken);
-        if (!claim.Succeeded || claim.Value is null) return false;
+        if (!claim.Succeeded || claim.Value is null)
+        {
+            logger?.LogWarning("EmployeeImportF1Checkpoint=operation_claim_not_acquired; ReasonCode={ReasonCode}",
+                claim.Status.ToString());
+            return false;
+        }
+        logger?.LogWarning("EmployeeImportF1Checkpoint=operation_claim_succeeded");
         await ProcessClaimedOperationAsync(claim.Value, leaseId, cancellationToken);
         return true;
     }
 
     private async Task ProcessClaimedOperationAsync(HRMS.Domain.Entities.EmployeeImportOperation claimed, Guid leaseId, CancellationToken cancellationToken)
     {
-        workerIdentity.Activate(claimed.InitiatedByUserId);
+        if (tenant.TenantId is Guid tenantId)
+            executionTenant?.Use(tenantId, claimed.InitiatedByUserId);
         try
         {
+            var canChangeEmployment = update is not null &&
+                await update.CanExecuteEmploymentAsync(claimed.TenantId, claimed.InitiatedByUserId, cancellationToken);
+            workerIdentity.Activate(claimed.InitiatedByUserId, canChangeEmployment);
             byte[] bytes;
             try
             {
@@ -231,16 +299,34 @@ public sealed class EmployeeBulkImportExecutionService(
                     "Import processing started.", cancellationToken);
                 if (!processing.Succeeded) return;
             }
+            var isUpsert = claimed.ImportMode == EmployeeImportMode.Upsert;
+            var hasUpdates = claimed.ImportMode != EmployeeImportMode.CreateOnly;
+            if (!Enum.IsDefined(claimed.ImportMode))
+            {
+                await FinalizeUnprocessableOperationAsync(claimed.Id, leaseId, "import_mode.unsupported",
+                    "This import mode cannot be processed.", cancellationToken);
+                return;
+            }
+            if (hasUpdates && (update is null || !await update.CanExecuteUpdateAsync(claimed.TenantId, claimed.InitiatedByUserId, claimed.ImportMode, cancellationToken)))
+            {
+                await FinalizeUnprocessableOperationAsync(claimed.Id, leaseId, "authorization.update_denied",
+                    "The initiating user no longer has the required permissions for this import mode.", cancellationToken);
+                return;
+            }
 
             var rows = await db.EmployeeImportRows.IgnoreQueryFilters()
                 .Where(x => x.TenantId == tenant.TenantId && x.OperationId == claimed.Id)
                 .OrderBy(x => x.ExcelRowNumber).ToListAsync(cancellationToken);
             var rowsToProcess = rows.Where(x => x.Status is EmployeeImportRowStatus.Pending or EmployeeImportRowStatus.Processing)
                 .Select(x => x.ExcelRowNumber).ToHashSet();
-            var validationResult = await ValidateAsync(bytes, cancellationToken);
+            var expectedTargets = isUpsert
+                ? rows.Where(x => x.PreparedTargetEmployeeId.HasValue).ToDictionary(x => x.ExcelRowNumber, x => x.PreparedTargetEmployeeId!.Value)
+                : null;
+            var validationResult = await ValidateAsync(bytes, claimed.ImportMode, cancellationToken, expectedTargets);
             var currentValidationInvalid = validationResult.Succeeded &&
-                (validationResult.Value!.Preview.Rows.Any(x => rowsToProcess.Contains(x.RowNumber) && x.Status == "Invalid") ||
-                 validationResult.Value.ValidatedRows.Count(x => rowsToProcess.Contains(x.ExcelRowNumber)) != rowsToProcess.Count);
+                (validationResult.Value!.Preview.TotalRows == 0 ||
+                 !hasUpdates && (validationResult.Value.Preview.Rows.Any(x => rowsToProcess.Contains(x.RowNumber) && x.Status == "Invalid") ||
+                 validationResult.Value.ValidatedRows.Count(x => rowsToProcess.Contains(x.ExcelRowNumber)) != rowsToProcess.Count));
             if (!validationResult.Succeeded || currentValidationInvalid)
             {
                 await FinalizeUnprocessableOperationAsync(claimed.Id, leaseId, "validation.changed",
@@ -250,122 +336,242 @@ public sealed class EmployeeBulkImportExecutionService(
 
             var currentValidation = validationResult.Value!;
             var rowsByNumber = currentValidation.ValidatedRows.ToDictionary(x => x.ExcelRowNumber);
-            foreach (var row in rows)
+            var rowIssues = hasUpdates ? currentValidation.Preview.Rows.ToDictionary(x => x.RowNumber) : null;
+            var retryRowIndex = -1;
+            var retryAttempts = 0;
+            for (var rowIndex = 0; rowIndex < rows.Count; rowIndex++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (row.Status is EmployeeImportRowStatus.Succeeded or EmployeeImportRowStatus.Failed or EmployeeImportRowStatus.Skipped) continue;
-                db.ClearChangeTracker();
-                var renewed = await persistence.RenewClaimAsync(claimed.Id, leaseId, cancellationToken);
-                if (!renewed.Succeeded) return;
-                var freshRowStatus = await db.EmployeeImportRows.IgnoreQueryFilters().AsNoTracking()
-                    .Where(x => x.TenantId == tenant.TenantId && x.OperationId == claimed.Id && x.ExcelRowNumber == row.ExcelRowNumber)
-                    .Select(x => x.Status).SingleAsync(cancellationToken);
-                if (freshRowStatus == EmployeeImportRowStatus.Processing)
-                {
-                    var recovered = await persistence.RecoverAbandonedClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId, cancellationToken);
-                    if (!recovered.Succeeded) return;
-                }
-                var started = await persistence.StartClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId, cancellationToken);
-                if (!started.Succeeded) return;
-
-                Result<EmployeeDto>? creation = null;
-                var runtimeFailed = false;
-                var ownershipLost = false;
-                Exception? onboardingException = null;
-                var failureStage = "transaction_begin";
+                var row = rows[rowIndex];
                 try
                 {
-                    await db.CreateExecutionStrategy().ExecuteAsync(async operationToken =>
-                    {
-                        db.ClearChangeTracker();
-                        creation = null;
-                        runtimeFailed = false;
-                        ownershipLost = false;
-                        onboardingException = null;
-                        failureStage = "transaction_begin";
-                        await using var transaction = await db.BeginTransactionAsync(IsolationLevel.Serializable, operationToken);
-                        failureStage = "commit_state_check";
-                        var alreadyCommitted = await db.EmployeeImportRows.IgnoreQueryFilters().AsNoTracking()
-                            .AnyAsync(x => x.TenantId == tenant.TenantId && x.OperationId == claimed.Id &&
-                                           x.ExcelRowNumber == row.ExcelRowNumber && x.Status == EmployeeImportRowStatus.Succeeded,
-                                operationToken);
-                        if (alreadyCommitted)
-                        {
-                            await transaction.RollbackAsync(CancellationToken.None);
-                            return;
-                        }
-
-                        failureStage = "employee_onboarding";
-                        creation = await employees.CreateOnboardingWithinTransactionAsync(rowsByNumber[row.ExcelRowNumber].Request,
-                            claimed.InitiatedByUserId.ToString("D"), claimed.Id, transaction, operationToken, canEditSensitive: true);
-                        if (!creation.Succeeded)
-                        {
-                            await transaction.RollbackAsync(CancellationToken.None);
-                            runtimeFailed = true;
-                            return;
-                        }
-                        failureStage = "claim_renewal";
-                        var renewedInTransaction = await persistence.RenewClaimAsync(claimed.Id, leaseId, operationToken);
-                        if (!renewedInTransaction.Succeeded)
-                        {
-                            await transaction.RollbackAsync(CancellationToken.None);
-                            ownershipLost = true;
-                            return;
-                        }
-                        failureStage = "row_completion";
-                        var completed = await persistence.CompleteRowWithinTransactionAsync(claimed.Id, row.ExcelRowNumber,
-                            creation.Value!.Id, creation.Value.EmployeeCode, leaseId, transaction, operationToken);
-                        if (!completed.Succeeded)
-                        {
-                            await transaction.RollbackAsync(CancellationToken.None);
-                            ownershipLost = true;
-                            return;
-                        }
-                        failureStage = "transaction_commit";
-                        await transaction.CommitAsync(operationToken);
-                    }, cancellationToken);
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception exception)
-                {
-                    onboardingException = exception;
-                    runtimeFailed = true;
-                }
-
-                if (ownershipLost) return;
-                if (runtimeFailed)
-                {
-                    var errorCategory = onboardingException is null
-                        ? $"result_{creation?.Status.ToString().ToLowerInvariant() ?? "unknown"}"
-                        : GetSafeErrorCategory(onboardingException);
-                    var failureStatus = onboardingException is null
-                        ? creation?.Status.ToString() ?? "Unknown"
-                        : "Exception";
-                    var failureFields = GetSafeFailureFields(creation?.Errors);
-                    logger?.LogError(
-                        "Employee import row onboarding failed. Operation {OperationId}, Excel row {ExcelRowNumber}, stage {FailureStage}, failure status {FailureStatus}, failure fields {FailureFields}, exception type {ExceptionType}, error category {ErrorCategory}.",
-                        claimed.Id,
-                        row.ExcelRowNumber,
-                        failureStage,
-                        failureStatus,
-                        failureFields,
-                        onboardingException?.GetType().Name ?? "None",
-                        errorCategory);
-                    if (onboardingException is not null && IsCriticalInfrastructureFailure(onboardingException))
-                    {
-                        await FinalizeUnprocessableOperationAsync(claimed.Id, leaseId, "employee.infrastructure_failure",
-                            "Import processing stopped because a required infrastructure service could not complete safely. Resolve the infrastructure issue before authorized recovery.",
-                            CancellationToken.None);
-                        return;
-                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (row.Status is EmployeeImportRowStatus.Succeeded or EmployeeImportRowStatus.Failed or EmployeeImportRowStatus.Skipped) continue;
                     db.ClearChangeTracker();
-                    var failure = BuildSafeRowFailure(creation, onboardingException);
-                    var failed = await persistence.FailClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId,
-                        failure.ErrorCode, failure.Message,
-                        rowsByNumber[row.ExcelRowNumber].Request.InitialEmployment.EmployeeCode,
-                        CancellationToken.None);
-                    if (!failed.Succeeded) return;
-                    continue;
+                    var renewed = await persistence.RenewClaimAsync(claimed.Id, leaseId, cancellationToken);
+                    if (!renewed.Succeeded) return;
+                    var freshRowStatus = await db.EmployeeImportRows.IgnoreQueryFilters().AsNoTracking()
+                        .Where(x => x.TenantId == tenant.TenantId && x.OperationId == claimed.Id && x.ExcelRowNumber == row.ExcelRowNumber)
+                        .Select(x => x.Status).SingleAsync(cancellationToken);
+                    if (freshRowStatus is EmployeeImportRowStatus.Succeeded or EmployeeImportRowStatus.Failed or EmployeeImportRowStatus.Skipped)
+                        continue;
+                    if (freshRowStatus == EmployeeImportRowStatus.Processing)
+                    {
+                        var recovered = await persistence.RecoverAbandonedClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId, cancellationToken);
+                        if (!recovered.Succeeded) return;
+                    }
+                    var started = await persistence.StartClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId, cancellationToken);
+                    if (!started.Succeeded) return;
+                    logger?.LogWarning("EmployeeImportF1Checkpoint=row_processing_started");
+                    var updateRow = currentValidation.UpdateRows?.GetValueOrDefault(row.ExcelRowNumber);
+                    var createRow = rowsByNumber.GetValueOrDefault(row.ExcelRowNumber);
+                    if (row.PreparedTargetEmployeeId is Guid preparedEmployeeId && updateRow is not null &&
+                        updateRow.EmployeeId != preparedEmployeeId)
+                    {
+                        var rejected = await persistence.FailClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId,
+                            "employee.concurrent_change", "This code identifies a different employee since preparation. Prepare a fresh workbook.",
+                            cancellationToken: cancellationToken);
+                        if (!rejected.Succeeded) return;
+                        continue;
+                    }
+                    var employmentDenied = !canChangeEmployment &&
+                        (updateRow?.RequiresEmploymentChange == true || createRow?.Supplement?.RequiresEmploymentChange == true);
+                    if (employmentDenied || updateRow is null && createRow is null)
+                    {
+                        var issue = rowIssues?.GetValueOrDefault(row.ExcelRowNumber)?.Issues.FirstOrDefault();
+                        var invalid = await persistence.FailClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId,
+                            employmentDenied ? "authorization.employment_denied" : issue?.ErrorCode ?? "validation.changed",
+                            employmentDenied ? "The initiating user no longer has Employment History Change permission." : issue?.Message ?? "The row is no longer valid.",
+                            cancellationToken: cancellationToken);
+                        if (!invalid.Succeeded) return;
+                        continue;
+                    }
+
+                    Result<EmployeeDto>? creation = null;
+                    var runtimeFailed = false;
+                    var ownershipLost = false;
+                    Exception? onboardingException = null;
+                    var failureStage = "transaction_begin";
+                    try
+                    {
+                        await db.CreateExecutionStrategy().ExecuteAsync(async operationToken =>
+                        {
+                            db.ClearChangeTracker();
+                            creation = null;
+                            runtimeFailed = false;
+                            ownershipLost = false;
+                            onboardingException = null;
+                            failureStage = "transaction_begin";
+                            await using var transaction = await db.BeginTransactionAsync(IsolationLevel.Serializable, operationToken);
+                            failureStage = "commit_state_check";
+                            var alreadyCommitted = await db.EmployeeImportRows.IgnoreQueryFilters().AsNoTracking()
+                                .AnyAsync(x => x.TenantId == tenant.TenantId && x.OperationId == claimed.Id &&
+                                               x.ExcelRowNumber == row.ExcelRowNumber && x.Status == EmployeeImportRowStatus.Succeeded,
+                                    operationToken);
+                            if (alreadyCommitted)
+                            {
+                                await transaction.RollbackAsync(CancellationToken.None);
+                                return;
+                            }
+
+                            Guid employeeId;
+                            string? employeeCode;
+                            if (updateRow is not null)
+                            {
+                                failureStage = "employee_update";
+                                var outcome = await updateRow.ApplyAsync(claimed.Id, claimed.InitiatedByUserId, claimed.PreparedAtUtc, operationToken);
+                                if (!outcome.Succeeded)
+                                {
+                                    creation = Result<EmployeeDto>.Failure(outcome.Status, outcome.Message, outcome.Errors);
+                                    await transaction.RollbackAsync(CancellationToken.None);
+                                    runtimeFailed = true;
+                                    return;
+                                }
+                                employeeId = updateRow.EmployeeId;
+                                employeeCode = updateRow.EmployeeCode;
+                            }
+                            else
+                            {
+                                if (isUpsert)
+                                {
+                                    failureStage = "upsert_target_check";
+                                    var key = createRow!.Request.InitialEmployment.EmployeeCode!.ToUpperInvariant();
+                                    if (await db.Employees.AsNoTracking().AnyAsync(x => x.TenantId == claimed.TenantId &&
+                                            x.EmployeeCode != null && x.EmployeeCode.ToUpper() == key, operationToken))
+                                    {
+                                        creation = Result<EmployeeDto>.Invalid("Employee Code", "This code is now in use. Prepare a fresh workbook.");
+                                        await transaction.RollbackAsync(CancellationToken.None);
+                                        runtimeFailed = true;
+                                        return;
+                                    }
+                                }
+                                failureStage = "employee_onboarding";
+                                creation = await employees.CreateOnboardingWithinTransactionAsync(createRow!.Request,
+                                    claimed.InitiatedByUserId.ToString("D"), claimed.Id, transaction, operationToken, canEditSensitive: true);
+                                if (!creation.Succeeded)
+                                {
+                                    logger?.LogError(
+                                        "Employee import onboarding result was rejected. Status={Status}; Message={Message}; TenantResolved={TenantResolved}; WorkerIdentityActive={WorkerIdentityActive}",
+                                        creation.Status, creation.Message, tenant.TenantId.HasValue, workerIdentity.IsActive);
+                                    await transaction.RollbackAsync(CancellationToken.None);
+                                    runtimeFailed = true;
+                                    return;
+                                }
+                                employeeId = creation.Value!.Id;
+                                employeeCode = creation.Value.EmployeeCode;
+                            }
+                            if (createRow is not null && (isUpsert || currentValidation.ChildData is not null))
+                            {
+                                failureStage = "employee_child_records";
+                                if (childImport is null || currentValidation.ChildData is null)
+                                    throw new InvalidOperationException("The child import service is unavailable.");
+                                var childResult = await childImport.PersistCreateOnlyAsync(
+                                    employeeId, employeeCode!, currentValidation.ChildData, operationToken, isUpsert ? claimed.Id : null);
+                                if (!childResult.Succeeded)
+                                {
+                                    creation = Result<EmployeeDto>.Failure(childResult.Status, childResult.Message, childResult.Errors);
+                                    await transaction.RollbackAsync(CancellationToken.None);
+                                    runtimeFailed = true;
+                                    return;
+                                }
+                            }
+                            if (createRow?.Supplement is { } supplement)
+                            {
+                                failureStage = "employee_supplement";
+                                var result = await supplement.ApplyAsync(employeeId, employeeCode!, claimed.Id, claimed.InitiatedByUserId, operationToken);
+                                if (!result.Succeeded)
+                                {
+                                    creation = Result<EmployeeDto>.Failure(result.Status, result.Message, result.Errors);
+                                    await transaction.RollbackAsync(CancellationToken.None);
+                                    runtimeFailed = true;
+                                    return;
+                                }
+                            }
+                            failureStage = "claim_renewal";
+                            var renewedInTransaction = await persistence.RenewClaimAsync(claimed.Id, leaseId, operationToken);
+                            if (!renewedInTransaction.Succeeded)
+                            {
+                                await transaction.RollbackAsync(CancellationToken.None);
+                                ownershipLost = true;
+                                return;
+                            }
+                            failureStage = "row_completion";
+                            var completed = await persistence.CompleteRowWithinTransactionAsync(claimed.Id, row.ExcelRowNumber,
+                                employeeId, employeeCode, leaseId, transaction, operationToken);
+                            if (!completed.Succeeded)
+                            {
+                                await transaction.RollbackAsync(CancellationToken.None);
+                                ownershipLost = true;
+                                return;
+                            }
+                            failureStage = "transaction_commit";
+                            try
+                            {
+                                await transaction.CommitAsync(operationToken);
+                            }
+                            catch (DbException exception)
+                            {
+                                throw new UnconfirmedImportCommitException(exception);
+                            }
+                        }, cancellationToken);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception exception) when (!IsRetryableDatabaseFailure(exception))
+                    {
+                        onboardingException = exception;
+                        runtimeFailed = true;
+                    }
+
+                    if (ownershipLost) return;
+                    if (runtimeFailed)
+                    {
+                        var errorCategory = onboardingException is null
+                            ? $"result_{creation?.Status.ToString().ToLowerInvariant() ?? "unknown"}"
+                            : GetSafeErrorCategory(onboardingException);
+                        var failureStatus = onboardingException is null
+                            ? creation?.Status.ToString() ?? "Unknown"
+                            : "Exception";
+                        var failureFields = GetSafeFailureFields(creation?.Errors);
+                        logger?.LogError(
+                            "Employee import row onboarding failed. Operation {OperationId}, Excel row {ExcelRowNumber}, stage {FailureStage}, failure status {FailureStatus}, failure fields {FailureFields}, exception type {ExceptionType}, error category {ErrorCategory}.",
+                            claimed.Id,
+                            row.ExcelRowNumber,
+                            failureStage,
+                            failureStatus,
+                            failureFields,
+                            onboardingException?.GetType().Name ?? "None",
+                            errorCategory);
+                        if (onboardingException is not null && IsCriticalInfrastructureFailure(onboardingException))
+                        {
+                            await FinalizeUnprocessableOperationAsync(claimed.Id, leaseId, "employee.infrastructure_failure",
+                                "Import processing stopped because a required infrastructure service could not complete safely. Resolve the infrastructure issue before authorized recovery.",
+                                CancellationToken.None);
+                            return;
+                        }
+                        db.ClearChangeTracker();
+                        var failure = BuildSafeRowFailure(creation, onboardingException);
+                        var failed = await persistence.FailClaimedRowAsync(claimed.Id, row.ExcelRowNumber, leaseId,
+                            failure.ErrorCode, failure.Message,
+                            updateRow?.EmployeeCode ?? createRow?.Request.InitialEmployment.EmployeeCode,
+                            CancellationToken.None);
+                        if (!failed.Succeeded) return;
+                        continue;
+                    }
+                }
+                catch (Exception exception) when (IsRetryableDatabaseFailure(exception))
+                {
+                    if (retryRowIndex != rowIndex)
+                    {
+                        retryRowIndex = rowIndex;
+                        retryAttempts = 0;
+                    }
+                    if (++retryAttempts > MaximumRowDatabaseRetries)
+                        throw;
+
+                    logger?.LogWarning(
+                        "Employee import will retry a database failure. Operation {OperationId}, Excel row {ExcelRowNumber}, attempt {RetryAttempt}, exception type {ExceptionType}.",
+                        claimed.Id, row.ExcelRowNumber, retryAttempts, exception.GetType().Name);
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * retryAttempts), cancellationToken);
+                    rowIndex--;
                 }
             }
 
@@ -387,6 +593,19 @@ public sealed class EmployeeBulkImportExecutionService(
         InvalidOperationException => "invalid_operation",
         _ => "unhandled_exception"
     };
+
+    private bool IsRetryableDatabaseFailure(Exception exception)
+    {
+        if (databaseErrors is not null &&
+            (databaseErrors.IsDeadlock(exception) || databaseErrors.IsCommandTimeout(exception))) return true;
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is TimeoutException or UnconfirmedImportCommitException or DbException { IsTransient: true })
+                return true;
+        return false;
+    }
+
+    private sealed class UnconfirmedImportCommitException(DbException cause)
+        : Exception("The database did not confirm the import row commit.", cause);
 
     private static bool IsCriticalInfrastructureFailure(Exception exception)
     {
@@ -500,10 +719,21 @@ public sealed class EmployeeBulkImportExecutionService(
         await persistence.TransitionClaimedAsync(operationId, leaseId, state, "Import processing finished.", cancellationToken);
     }
 
-    private async Task<Result<EmployeeBulkUploadValidationResult>> ValidateAsync(byte[] bytes, CancellationToken cancellationToken)
+    private bool CanRequestMode(EmployeeImportMode mode) => mode switch
+    {
+        EmployeeImportMode.Upsert => update?.CanRequestUpsert == true,
+        EmployeeImportMode.UpdateOnly => update?.CanRequestUpdate == true,
+        EmployeeImportMode.CreateOnly => authorization?.HasAnyPermission(Permissions.Employee.Create) ?? true,
+        _ => false
+    };
+
+    private async Task<Result<EmployeeBulkUploadValidationResult>> ValidateAsync(byte[] bytes, EmployeeImportMode mode, CancellationToken cancellationToken,
+        IReadOnlyDictionary<int, Guid>? upsertTargets = null)
     {
         await using var stream = new MemoryStream(bytes, writable: false);
-        return await validation.ValidateForExecutionAsync(stream, cancellationToken);
+        return upsertTargets is null
+            ? await validation.ValidateForExecutionAsync(stream, mode, cancellationToken)
+            : await validation.RevalidateUpsertAsync(stream, upsertTargets, cancellationToken);
     }
 
     private async Task MarkPreExecutionFailureAsync(Guid operationId, EmployeeBulkUploadValidationResult? validationResult, CancellationToken ct)

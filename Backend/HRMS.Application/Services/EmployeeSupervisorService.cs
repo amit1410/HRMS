@@ -93,8 +93,22 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
         return Result<EmployeeSupervisorDto>.Success(supervisor);
     }
 
-    public async Task<Result<EmployeeSupervisorDto>> UpsertAsync(
+    public Task<Result<EmployeeSupervisorDto>> UpsertAsync(
+        Guid employeeId, EmployeeSupervisorRequest request, CancellationToken cancellationToken = default) =>
+        UpsertCoreAsync(employeeId, request, updateL1: true, cancellationToken);
+
+    public Task<Result<EmployeeSupervisorDto>> UpsertAdditionalAsync(
         Guid employeeId, EmployeeSupervisorRequest request, CancellationToken cancellationToken = default)
+    {
+        if (_db.CurrentTransaction is null || request.L1ManagerId.HasValue ||
+            request.L1ManagerCode is not null || request.L1ManagerName is not null)
+            return Task.FromResult(Result<EmployeeSupervisorDto>.Invalid("l1ManagerId",
+                "Additional supervisors require an active import transaction. Change L1 through employment history."));
+        return UpsertCoreAsync(employeeId, request, updateL1: false, cancellationToken);
+    }
+
+    private async Task<Result<EmployeeSupervisorDto>> UpsertCoreAsync(
+        Guid employeeId, EmployeeSupervisorRequest request, bool updateL1, CancellationToken cancellationToken)
     {
         if (_tenantContext.TenantId is not Guid tenantId)
         {
@@ -114,13 +128,13 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
         }
 
         var businessDate = BusinessDateToday();
-        var effectiveManagerId = await _db.EmployeeEmploymentHistory
+        var effectiveManagerId = updateL1 ? await _db.EmployeeEmploymentHistory
             .Where(h => h.EmployeeId == employeeId && h.TenantId == tenantId && !h.IsSuperseded &&
                         h.EffectiveFrom <= businessDate && (h.EffectiveTo == null || h.EffectiveTo >= businessDate))
             .OrderByDescending(h => h.EffectiveFrom)
             .ThenByDescending(h => h.RevisionNumber)
             .Select(h => h.ManagerId)
-            .FirstOrDefaultAsync(cancellationToken);
+            .FirstOrDefaultAsync(cancellationToken) : null;
         if (effectiveManagerId is Guid currentManagerId && request.L1ManagerId != currentManagerId)
         {
             return Result<EmployeeSupervisorDto>.Invalid(
@@ -132,14 +146,19 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
 
         if (existing is null)
         {
+            var effectiveL1 = updateL1 ? null : await _db.EmployeeEmploymentHistory.AsNoTracking()
+                .Where(h => h.TenantId == tenantId && h.EmployeeId == employeeId && !h.IsSuperseded &&
+                    h.EffectiveFrom <= businessDate && (h.EffectiveTo == null || h.EffectiveTo >= businessDate))
+                .OrderByDescending(h => h.EffectiveFrom).ThenByDescending(h => h.RevisionNumber)
+                .Select(h => new { h.ManagerId, h.ManagerCode, h.ManagerName }).FirstOrDefaultAsync(cancellationToken);
             var supervisor = new EmployeeSupervisor
             {
                 Id = Guid.NewGuid(),
                 TenantId = tenantId,
                 EmployeeId = employeeId,
-                L1ManagerCode = Normalize(request.L1ManagerCode),
-                L1ManagerName = Normalize(request.L1ManagerName),
-                L1ManagerId = request.L1ManagerId,
+                L1ManagerCode = effectiveL1?.ManagerCode ?? Normalize(request.L1ManagerCode),
+                L1ManagerName = effectiveL1?.ManagerName ?? Normalize(request.L1ManagerName),
+                L1ManagerId = effectiveL1?.ManagerId ?? request.L1ManagerId,
                 L2ManagerCode = Normalize(request.L2ManagerCode),
                 L2ManagerName = Normalize(request.L2ManagerName),
                 L2ManagerId = request.L2ManagerId,
@@ -167,9 +186,12 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
         }
         else
         {
-            existing.L1ManagerCode = Normalize(request.L1ManagerCode);
-            existing.L1ManagerName = Normalize(request.L1ManagerName);
-            existing.L1ManagerId = request.L1ManagerId;
+            if (updateL1)
+            {
+                existing.L1ManagerCode = Normalize(request.L1ManagerCode);
+                existing.L1ManagerName = Normalize(request.L1ManagerName);
+                existing.L1ManagerId = request.L1ManagerId;
+            }
             existing.L2ManagerCode = Normalize(request.L2ManagerCode);
             existing.L2ManagerName = Normalize(request.L2ManagerName);
             existing.L2ManagerId = request.L2ManagerId;
@@ -194,7 +216,8 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
             existing.ModifiedDate = DateTime.UtcNow;
         }
 
-        await SynchronizeL1Async(employeeId, tenantId, request, cancellationToken);
+        if (updateL1)
+            await SynchronizeL1Async(employeeId, tenantId, request, cancellationToken);
         await _db.SaveChangesAsync(cancellationToken);
 
         _logger.LogInformation("Upserted supervisor for employee {EmployeeId} in tenant {TenantId}.", employeeId, tenantId);

@@ -18,6 +18,8 @@ public sealed class PayrollInputsConcurrencyTests
     public async Task Validate_vs_line_edit()
     {
         await using var database = await SharedDatabase.CreateAsync(PayrollInputBatchStatus.Draft, PayrollInputLineStatus.Staged);
+        var initialVersion = await database.Observer.PayrollInputBatches.Where(x => x.Id == database.BatchId)
+            .Select(x => x.ConcurrencyVersion).SingleAsync();
         var first = new PayrollInputService(database.CreateContext(), database.Tenant, TimeProvider.System);
         var second = new PayrollInputService(database.CreateContext(), database.Tenant, TimeProvider.System);
         var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -31,15 +33,33 @@ public sealed class PayrollInputsConcurrencyTests
         Assert.Null(editResult.Exception);
         database.Observer.ChangeTracker.Clear();
         var final = await database.Observer.PayrollInputLines.SingleAsync(x => x.Id == database.LineId);
-        if (editResult.Value?.Succeeded == true)
-        {
+        var batch = await database.Observer.PayrollInputBatches.SingleAsync(x => x.Id == database.BatchId);
+        var validated = validationResult.Value?.Succeeded == true;
+        var edited = editResult.Value?.Succeeded == true;
+        Assert.True(validated || edited);
+        Assert.Equal(initialVersion + (validated ? 1 : 0) + (edited ? 1 : 0), batch.ConcurrencyVersion);
+        if (edited)
             Assert.Equal("edited", final.Remarks);
-            Assert.Equal(PayrollInputBatchStatus.Draft, (await database.Observer.PayrollInputBatches.SingleAsync(x => x.Id == database.BatchId)).Status);
+
+        // If both commits succeed, either serial ordering is legal. The last command owns
+        // the batch and line state, and a successful edit must survive later validation.
+        if (batch.Status == PayrollInputBatchStatus.Draft)
+        {
+            Assert.True(edited);
+            Assert.Equal(PayrollInputLineStatus.Staged, final.Status);
+            Assert.Equal(0, batch.ValidRows);
         }
         else
         {
-            Assert.Equal(PayrollInputBatchStatus.Validated, (await database.Observer.PayrollInputBatches.SingleAsync(x => x.Id == database.BatchId)).Status);
+            Assert.True(validated);
+            Assert.Equal(PayrollInputBatchStatus.Validated, batch.Status);
+            Assert.Equal(PayrollInputLineStatus.Valid, final.Status);
+            Assert.Equal(1, batch.ValidRows);
         }
+        var events = await database.Observer.PayrollInputHistories.Where(x => x.BatchId == database.BatchId)
+            .Select(x => x.Event).ToListAsync();
+        Assert.Equal(edited ? 1 : 0, events.Count(x => x == PayrollInputHistoryEvent.Corrected));
+        Assert.Equal(validated ? 1 : 0, events.Count(x => x == PayrollInputHistoryEvent.Validated));
         Assert.Empty(await database.Observer.PayrollInputValidationIssues.Where(x => x.LineId == database.LineId).ToListAsync());
     }
 

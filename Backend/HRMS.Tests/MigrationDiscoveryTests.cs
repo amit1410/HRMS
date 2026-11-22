@@ -3,10 +3,14 @@ using HRMS.Infrastructure.Persistence.Catalog;
 using HRMS.Tests.TestSupport;
 using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Migrations.Operations;
+using Microsoft.Data.Sqlite;
 
 namespace HRMS.Tests;
 
-public sealed class MigrationDiscoveryTests
+public sealed class MigrationDiscoveryTests(ITestOutputHelper output)
 {
     [Fact]
     public void Migration_host_finds_API_settings_when_started_from_its_project_directory()
@@ -103,7 +107,7 @@ public sealed class MigrationDiscoveryTests
         Assert.Contains("20260915100000_EnhanceUserRoleAssignments", migrations);
         Assert.Contains("20261028043743_AddEmployeeImportPersistence", migrations);
         Assert.Contains("20261028052420_AddEmployeeImportClaimLease", migrations);
-        Assert.Equal(95, migrations.Length);
+        Assert.Equal(97, migrations.Length);
         Assert.Equal(migrations.Length, migrations.Distinct(StringComparer.Ordinal).Count());
         Assert.True(
             Array.IndexOf(migrations, "20260907182803_AddUserInvitations")
@@ -112,5 +116,72 @@ public sealed class MigrationDiscoveryTests
             Array.IndexOf(migrations, "20261028043743_AddEmployeeImportPersistence")
                 < Array.IndexOf(migrations, "20261028052420_AddEmployeeImportClaimLease"));
         Assert.Contains("20260913130001_AddEmployeeNoticePeriod", migrations);
+    }
+
+    [Theory]
+    [InlineData(false, "uniqueidentifier")]
+    [InlineData(true, "char(36)")]
+    public void Employee_import_target_migration_adds_a_nullable_identifier_to_both_tenant_providers(bool mysql, string columnType)
+    {
+        const string prior = "20261118120000_AddEmployeeImportMode";
+        const string migrationId = "20261119120000_AddEmployeeImportPreparedTarget";
+        var options = new DbContextOptionsBuilder<HrmsDbContext>();
+        if (mysql)
+            options.UseMySQL("Server=not-opened;Database=not-opened;",
+                provider => provider.MigrationsAssembly("HRMS.Infrastructure.MySqlMigrations"));
+        else
+            options.UseSqlServer("Server=not-opened;Database=not-opened;");
+        using var db = new HrmsDbContext(options.Options, new TestTenantContext());
+        var migrations = db.GetService<IMigrationsAssembly>();
+        var migration = migrations.CreateMigration(migrations.Migrations[migrationId], db.Database.ProviderName!);
+        var operation = Assert.IsType<AddColumnOperation>(Assert.Single(migration.UpOperations));
+        Assert.Equal(("EmployeeImportRows", "PreparedTargetEmployeeId", columnType),
+            (operation.Table, operation.Name, operation.ColumnType));
+        Assert.True(operation.IsNullable);
+        Assert.Null(operation.DefaultValue);
+        var script = db.GetService<IMigrator>().GenerateScript(prior, migrationId);
+        Assert.Matches(@"(?is)ALTER\s+TABLE\s+[^\r\n]+EmployeeImportRows[^\r\n]+\bADD\b[^\r\n]+PreparedTargetEmployeeId", script);
+    }
+
+    [Theory]
+    [InlineData(false, "20261104173442_AddEmployeeImportRecoveryAudit")]
+    [InlineData(true, "20261104173339_AddEmployeeImportRecoveryAudit")]
+    public async Task Employee_import_mode_migration_is_discoverable_and_backfills_legacy_rows(bool mysql, string previousMigration)
+    {
+        const string id = "20261118120000_AddEmployeeImportMode";
+        var options = new DbContextOptionsBuilder<HrmsDbContext>();
+        if (mysql)
+            options.UseMySQL("Server=not-opened;Database=not-opened;",
+                provider => provider.MigrationsAssembly("HRMS.Infrastructure.MySqlMigrations"));
+        else
+            options.UseSqlServer("Server=not-opened;Database=not-opened;");
+        using var db = new HrmsDbContext(options.Options, new TestTenantContext());
+        var migrations = db.GetService<IMigrationsAssembly>();
+        var migration = migrations.CreateMigration(migrations.Migrations[id], db.Database.ProviderName!);
+        var operation = Assert.IsType<AddColumnOperation>(Assert.Single(migration.UpOperations));
+        Assert.Equal("EmployeeImportOperations", operation.Table);
+        Assert.Equal("ImportMode", operation.Name);
+        Assert.Equal(0, operation.DefaultValue);
+        Assert.False(operation.IsNullable);
+        var script = db.GetService<IMigrator>().GenerateScript(previousMigration, id);
+        Assert.Matches(@"(?is)ALTER\s+TABLE\s+[^\r\n]+EmployeeImportOperations[^\r\n]+\bADD\b[^\r\n]+ImportMode[^\r\n]+DEFAULT\s+0", script);
+        output.WriteLine(script);
+
+        // Apply the same additive operation through SQLite's SQL generator to an existing row.
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        using var sqlite = new HrmsDbContext(new DbContextOptionsBuilder<HrmsDbContext>().UseSqlite(connection).Options,
+            new TestTenantContext());
+        await sqlite.Database.ExecuteSqlRawAsync("CREATE TABLE EmployeeImportOperations (Id INTEGER PRIMARY KEY)");
+        await sqlite.Database.ExecuteSqlRawAsync("INSERT INTO EmployeeImportOperations (Id) VALUES (1)");
+        foreach (var command in sqlite.GetService<IMigrationsSqlGenerator>().Generate(migration.UpOperations))
+        {
+            await using var sql = connection.CreateCommand();
+            sql.CommandText = command.CommandText;
+            await sql.ExecuteNonQueryAsync();
+        }
+        await using var read = connection.CreateCommand();
+        read.CommandText = "SELECT ImportMode FROM EmployeeImportOperations WHERE Id = 1";
+        Assert.Equal(0L, await read.ExecuteScalarAsync());
     }
 }

@@ -5,6 +5,7 @@ using HRMS.Domain.Entities.Separation;
 using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence.Conversions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using MySql.EntityFrameworkCore.Extensions;
 using RoleEntity = HRMS.Domain.Entities.Role;
@@ -354,6 +355,14 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
         configurationBuilder.Properties<DateTime>().HaveConversion<UtcDateTimeConverter>();
     }
 
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    {
+        base.OnConfiguring(optionsBuilder);
+        if (optionsBuilder.Options.Extensions.Any(extension => extension.Info.IsDatabaseProvider &&
+            extension.GetType().Assembly == typeof(SqlServerMigrationsSqlGenerator).Assembly))
+            optionsBuilder.ReplaceService<IMigrationsSqlGenerator, SqlServerTenantMigrationsSqlGenerator>();
+    }
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -391,6 +400,13 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
         modelBuilder.ApplyConfigurationsFromAssembly(
             typeof(HrmsDbContext).Assembly,
             type => type.Namespace?.StartsWith(CatalogConfigurationsNamespace, StringComparison.Ordinal) != true);
+
+        if (Database.IsSqlServer())
+        {
+            modelBuilder.Entity<WelcomeInvitationBatch>()
+                .HasMany(x => x.Attempts).WithOne(x => x.Batch).HasForeignKey(x => x.BatchId)
+                .OnDelete(DeleteBehavior.ClientSetNull);
+        }
 
         if (Database.IsMySql())
         {

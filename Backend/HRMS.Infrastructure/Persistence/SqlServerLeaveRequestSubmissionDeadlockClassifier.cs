@@ -15,4 +15,12 @@ public sealed class SqlServerLeaveRequestSubmissionDeadlockClassifier : ILeaveRe
 
         return false;
     }
+
+    public bool IsCommandTimeout(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (current is SqlException { Number: -2 or 1222 })
+                return true;
+        return false;
+    }
 }

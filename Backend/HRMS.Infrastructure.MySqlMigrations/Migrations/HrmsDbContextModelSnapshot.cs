@@ -5034,6 +5034,11 @@ namespace HRMS.Infrastructure.MySqlMigrations.Migrations
                     b.Property<Guid>("ImportBatchId")
                         .HasColumnType("char(36)");
 
+                    b.Property<int>("ImportMode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
+
                     b.Property<Guid>("InitiatedByUserId")
                         .HasColumnType("char(36)");
 
@@ -5199,6 +5204,9 @@ namespace HRMS.Infrastructure.MySqlMigrations.Migrations
                         .HasColumnType("datetime(6)");
 
                     b.Property<Guid>("OperationId")
+                        .HasColumnType("char(36)");
+
+                    b.Property<Guid?>("PreparedTargetEmployeeId")
                         .HasColumnType("char(36)");
 
                     b.Property<DateTime?>("ProcessingCompletedAtUtc")

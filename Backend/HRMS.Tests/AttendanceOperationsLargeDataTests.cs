@@ -11,7 +11,6 @@ using HRMS.Infrastructure.Persistence.Seed;
 using HRMS.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Xunit.Abstractions;
 
 namespace HRMS.Tests;
 
@@ -163,6 +162,8 @@ public sealed class AttendanceOperationsLargeDataTests : IClassFixture<Attendanc
     [Fact]
     public async Task Bulk_large_data_is_scoped_audited_idempotent_and_conflict_safe()
     {
+        await using var data = new LargeDataFixture();
+        await data.InitializeAsync();
         const int bulkCount = 1_000;
         await using (var db = data.Database.CreateContext(new TestTenantContext(data.TenantId, data.ActorId)))
         {
@@ -390,7 +391,7 @@ public sealed class AttendanceOperationsLargeDataTests : IClassFixture<Attendanc
             TimeManagerEmployeeIds = [.. EmployeeIds.Skip(3_000).Take(3_000)];
         }
 
-        public async Task InitializeAsync()
+        public async ValueTask InitializeAsync()
         {
             var prep = Stopwatch.StartNew();
             var tenantCode = $"L{TenantId:N}"[..12];
@@ -480,7 +481,7 @@ public sealed class AttendanceOperationsLargeDataTests : IClassFixture<Attendanc
             PreparationDuration = prep.Elapsed;
         }
 
-        public Task DisposeAsync() { Database.Dispose(); return Task.CompletedTask; }
+        public ValueTask DisposeAsync() { Database.Dispose(); return ValueTask.CompletedTask; }
 
         private async Task SeedFinalizationTenantAsync()
         {

@@ -12,6 +12,7 @@ using HRMS.Domain.Entities;
 using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence.Seed;
 using HRMS.Infrastructure.Security;
+using HRMS.Infrastructure.BulkImport;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -23,6 +24,7 @@ using Amazon.S3;
 using Amazon.S3.Model;
 using ClosedXML.Excel;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using System.Security.Cryptography;
 using System.Net;
@@ -46,8 +48,6 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
     {
         var configuration = EmployeeImportMySqlAcceptanceConfiguration.Read(
             values ?? EmployeeImportMySqlAcceptanceEnvironment.Snapshot());
-        if (configuration.DatabaseMode == EmployeeImportDatabaseMode.AdoptExistingEmpty)
-            throw new NotImplementedException("AdoptExistingEmpty is not ready for execution in Phase A. Phase B must implement and approve the complete read-only preflight and mutation boundary first; no resource was touched.");
         ValidateComposeConfiguration(configuration);
         ValidateStorageConfiguration(configuration);
         using var credentialScope = EmployeeImportMySqlCredentialAdapter.BeginPromptSession(configuration);
@@ -63,17 +63,31 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             // This is the first provider operation; the gate above has already validated every approval and target.
             beforeFirstConnection?.Invoke();
             await checkpoints.RunAsync("target_verified", () => VerifyTargetAsync(configuration, cancellationToken));
-            stage = "run-scoped database absence verification";
-            foreach (var database in manifest.Databases)
-                if (await DatabaseExistsAsync(configuration, database.Name, cancellationToken))
-                    throw new InvalidOperationException("Refusing to use an existing database in the disposable allowlist.");
-
-            stage = "run-scoped database creation";
-            foreach (var database in manifest.Databases)
+            if (configuration.DatabaseMode == EmployeeImportDatabaseMode.AdoptExistingEmpty)
             {
-                await CreateOwnedDatabaseAsync(configuration, database.Name, database.OwnershipMarker, cancellationToken);
-                manifest = Update(manifest, database.Name, created: true);
-                await EmployeeImportMySqlOwnershipManifest.WriteNewOrReplaceAsync(manifest, configuration.ManifestPath, cancellationToken);
+                stage = "run-scoped pre-provisioned database verification";
+                foreach (var database in manifest.Databases)
+                {
+                    if (!await DatabaseExistsAsync(configuration, database.Name, cancellationToken))
+                        throw new InvalidOperationException($"Pre-provisioned database '{database.Name}' does not exist.");
+                    if (!await IsDatabaseEmptyAsync(configuration, database.Name, cancellationToken))
+                        throw new InvalidOperationException($"Pre-provisioned database '{database.Name}' is not empty.");
+                }
+            }
+            else
+            {
+                stage = "run-scoped database absence verification";
+                foreach (var database in manifest.Databases)
+                    if (await DatabaseExistsAsync(configuration, database.Name, cancellationToken))
+                        throw new InvalidOperationException("Refusing to use an existing database in the disposable allowlist.");
+
+                stage = "run-scoped database creation";
+                foreach (var database in manifest.Databases)
+                {
+                    await CreateOwnedDatabaseAsync(configuration, database.Name, database.OwnershipMarker, cancellationToken);
+                    manifest = Update(manifest, database.Name, created: true);
+                    await EmployeeImportMySqlOwnershipManifest.WriteNewOrReplaceAsync(manifest, configuration.ManifestPath, cancellationToken);
+                }
             }
 
             stage = "catalog migration";
@@ -139,6 +153,8 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         var manifest = System.Text.Json.JsonSerializer.Deserialize<EmployeeImportMySqlOwnershipManifest>(manifestText,
             new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
             ?? throw new InvalidOperationException("The disposable ownership manifest is malformed.");
+        if (manifest.OwnershipKind == "AdoptedExistingEmpty" || configuration.DatabaseMode == EmployeeImportDatabaseMode.AdoptExistingEmpty)
+            throw new InvalidOperationException("Cleanup is refused for AdoptedExistingEmpty databases; they were provisioned outside the acceptance harness.");
         await VerifyTargetAsync(configuration, cancellationToken);
         var observed = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var db in manifest.Databases)
@@ -155,8 +171,11 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
     private static EmployeeImportMySqlOwnershipManifest NewManifest(EmployeeImportMySqlAcceptanceConfiguration c)
     {
         var names = new[] { c.CatalogDatabase, c.TenantDatabase, c.MigrationDownDatabase };
-        return new(1, c.RunId, c.ServerIdentity, c.HostPort, c.ServerPort,
-            names.Select(name => new EmployeeImportOwnedDatabase(name, false, false,
+        return new(1, c.DatabaseMode == EmployeeImportDatabaseMode.AdoptExistingEmpty ? "AdoptedExistingEmpty" : "OwnedByHarness",
+            c.RunId, c.ServerIdentity, c.HostPort, c.ServerPort,
+            names.Select(name => new EmployeeImportOwnedDatabase(name,
+                c.DatabaseMode == EmployeeImportDatabaseMode.AdoptExistingEmpty ? "AdoptedExistingEmpty" : "OwnedByHarness",
+                false, false,
                 $"HRMS-EMPLOYEE-IMPORT-F1|{c.ServerIdentity}|{c.RunId}|{name}")).ToArray(), DateTimeOffset.UtcNow);
     }
 
@@ -165,11 +184,9 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
 
     private static async Task VerifyTargetAsync(EmployeeImportMySqlAcceptanceConfiguration c, CancellationToken ct)
     {
-        await using var connection = await OpenAdminAsync(c, ct);
-        var host = Convert.ToString(await ScalarAsync(connection, "SELECT @@hostname", ct), System.Globalization.CultureInfo.InvariantCulture);
-        var port = Convert.ToInt32(await ScalarAsync(connection, "SELECT @@port", ct), System.Globalization.CultureInfo.InvariantCulture);
-        if (!string.Equals(host, c.ServerIdentity, StringComparison.Ordinal) || port != c.ServerPort)
-            throw new InvalidOperationException("Observed MySQL server identity or port does not match the approved disposable target.");
+        var target = await EmployeeImportMySqlTargetVerifier.ReadAsync(
+            EmployeeImportMySqlCredentialAdapter.Connection(c, "mysql"), ct);
+        EmployeeImportMySqlTargetVerifier.Verify(target, c.ServerIdentity, c.ServerPort);
     }
 
     private static void ValidateStorageConfiguration(EmployeeImportMySqlAcceptanceConfiguration c)
@@ -206,10 +223,19 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
 
     private static async Task<bool> DatabaseExistsAsync(EmployeeImportMySqlAcceptanceConfiguration c, string name, CancellationToken ct)
     {
-        await using var connection = await OpenAdminAsync(c, ct);
+        await using var connection = await OpenInspectionAsync(c, ct);
         await using var command = connection.CreateCommand(); command.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = @db";
         command.Parameters.AddWithValue("@db", name);
         return Convert.ToInt32(await command.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) > 0;
+    }
+
+    private static async Task<bool> IsDatabaseEmptyAsync(EmployeeImportMySqlAcceptanceConfiguration c, string name, CancellationToken ct)
+    {
+        await using var connection = await OpenInspectionAsync(c, ct);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = @db";
+        command.Parameters.AddWithValue("@db", name);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) == 0;
     }
 
     private static async Task CreateOwnedDatabaseAsync(EmployeeImportMySqlAcceptanceConfiguration c, string name, string marker, CancellationToken ct)
@@ -259,10 +285,17 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         await checkpoints.BeginAsync("synthetic_tenant_creation");
         var tenantId = Guid.NewGuid();
         var userId = Guid.NewGuid();
+        var canonicalTenantCode = EmployeeImportF1TenantIdentity.TenantCode(tenantId);
         var shard = new Tenant
         {
-            Id = tenantId, TenantCode = $"F1{tenantId:N}"[..12], TenantName = "Employee import F1 synthetic tenant",
-            Host = $"{tenantId:N}.f1.invalid", ShardKey = c.TenantDatabase,
+            Id = tenantId, TenantCode = canonicalTenantCode, TenantName = "Employee import F1 synthetic tenant",
+            Host = $"{tenantId:N}.f1.invalid",
+            // The normal MySQL development template owns the stable `hrms_` database prefix.
+            // Keep the catalog shard key as the suffix so runtime routing resolves exactly to the
+            // run-owned database created by this harness (and never to a doubled `hrms_hrms_...` name).
+            ShardKey = c.TenantDatabase.StartsWith("hrms_", StringComparison.Ordinal)
+                ? c.TenantDatabase[5..]
+                : c.TenantDatabase,
             DatabaseProvider = DatabaseProviderType.MySql, Status = TenantStatus.Active
         };
         await checkpoints.CompleteAsync();
@@ -397,7 +430,10 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             {
                 department = await EmployeeImportAcceptanceMasterData.ResolveDepartmentAsync(db, tenantId, ct);
             });
-            var initialNames = new[] { "SyntheticF1A", "SyntheticF1B", "SyntheticF1C" };
+            var tenRowScenario = string.Equals(Environment.GetEnvironmentVariable("HRMS_EMPLOYEE_IMPORT_F1_SCENARIO"), "TenRows", StringComparison.Ordinal);
+            var initialNames = tenRowScenario
+                ? Enumerable.Range(1, 10).Select(index => $"SyntheticF1{index:00}").ToArray()
+                : ["SyntheticF1A", "SyntheticF1B", "SyntheticF1C"];
             var sensitiveIdentifiers = Array.Empty<string>();
             await checkpoints.RunAsync("synthetic_rows_generation", () =>
             {
@@ -471,6 +507,20 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             var interruptAtNextRow = new PauseAtRowStartInterceptor(3);
             using var interruptedHost = new EmployeeImportF1ApiFactory(c, workerEnabled: true,
                 shard.TenantCode, prepared!.Value.OperationId, interruptAtNextRow);
+            var configuredWorker = interruptedHost.Server.Services.GetServices<IHostedService>()
+                .OfType<EmployeeBulkImportWorker>()
+                .SingleOrDefault();
+            if (configuredWorker is null)
+                throw new InvalidOperationException("WORKER_SERVICE_NOT_REGISTERED");
+            var workerDiagnostics = configuredWorker.StartupDiagnostics;
+            if (!workerDiagnostics.Enabled)
+                throw new InvalidOperationException("WORKER_DISABLED");
+            if (workerDiagnostics.PollIntervalSeconds != 1 ||
+                !workerDiagnostics.TargetTenantConfigured ||
+                !workerDiagnostics.TargetOperationConfigured)
+                throw new InvalidOperationException("WORKER_OPTIONS_INCOMPLETE");
+            if (!configuredWorker.IsConfiguredFor(shard.TenantCode, prepared.Value.OperationId))
+                throw new InvalidOperationException("WORKER_TARGET_MISMATCH");
             await checkpoints.RunAsync("worker_startup", () => Task.CompletedTask);
             using (var interruptedClient = interruptedHost.CreateClientFor(shard.Host))
             {
@@ -484,7 +534,14 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                 // SaveChanges would be treated as a recoverable row failure by the worker and
                 // would not simulate a process interruption or preserve the processing lease.
                 await checkpoints.RunAsync("row3_pause", () => interruptAtNextRow.Entered.Task.WaitAsync(TimeSpan.FromSeconds(45), ct));
-                await checkpoints.RunAsync("host_shutdown", () => interruptedHost.StopHostAsync(ct));
+                await checkpoints.RunAsync("host_shutdown", () =>
+                {
+                    // Dispose the isolated host to model an abrupt process interruption while the
+                    // row-save interceptor is paused. The subsequent cancellation checkpoint proves
+                    // the real hosted worker observed shutdown before recovery begins.
+                    interruptedHost.Dispose();
+                    return Task.CompletedTask;
+                });
                 await checkpoints.RunAsync("cancellation", () => interruptAtNextRow.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(10), ct));
             }
 
@@ -543,25 +600,35 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
             pauseAtRecovery.Release.TrySetResult();
             await checkpoints.RunAsync("final_completion", () => WaitForImportAsync(c, tenantId, seededUser, prepared!.Value.OperationId,
                 (_, operation) => Task.FromResult(operation.State == EmployeeImportOperationState.Completed), ct));
+            await checkpoints.BeginAsync("post_recovery_direct_status");
             var status = await execution.GetStatusAsync(prepared.Value.OperationId, cancellationToken: ct);
-            if (!status.Succeeded || status.Value!.State != "Completed" || status.Value.SucceededRows != 3 ||
-                status.Value.Rows.Select(x => x.EmployeeCode).Distinct(StringComparer.Ordinal).Count() != 3)
+            if (!status.Succeeded || status.Value!.State != "Completed" || status.Value.SucceededRows != initialNames.Length ||
+                status.Value.Rows.Select(x => x.EmployeeCode).Distinct(StringComparer.Ordinal).Count() != initialNames.Length)
                 throw new InvalidOperationException("Recovered hosted worker did not complete each employee exactly once with unique generated codes.");
+            Console.Error.WriteLine("EmployeeImportF1Checkpoint=post_recovery_direct_status_verified");
             var publicStatus = System.Text.Json.JsonSerializer.Serialize(status.Value);
             if (sensitiveIdentifiers.Any(value => publicStatus.Contains(value, StringComparison.Ordinal)))
                 throw new InvalidOperationException("Sensitive synthetic identifiers leaked into the import status response.");
+            await checkpoints.CompleteAsync();
+            await checkpoints.BeginAsync("post_recovery_durable_counts");
             var importedEmployees = await db.Employees.IgnoreQueryFilters().Where(x => initialNames.Contains(x.FirstName)).ToListAsync(ct);
             if (importedEmployees.Count != initialNames.Length || importedEmployees.Any(x => x.TenantId != tenantId || string.IsNullOrWhiteSpace(x.EmployeeCode)))
                 throw new InvalidOperationException("Hosted worker did not persist every employee under the catalog-selected tenant shard with a generated code.");
             var audits = await db.EmployeeAuditLogs.IgnoreQueryFilters().Where(x => x.TenantId == tenantId && x.ImportBatchId == prepared.Value.OperationId).CountAsync(ct);
-            if (audits < 3) throw new InvalidOperationException("Employee import audit association was not persisted for each successful row.");
+            if (audits < initialNames.Length) throw new InvalidOperationException("Employee import audit association was not persisted for each successful row.");
+            await checkpoints.CompleteAsync();
+            await checkpoints.BeginAsync("post_recovery_history");
             db.ClearChangeTracker();
             var operation = await db.EmployeeImportOperations.IgnoreQueryFilters().SingleAsync(x => x.Id == prepared.Value.OperationId, ct);
-            if (operation.SucceededRows != 3 || operation.FailedRows != 0 || operation.SkippedRows != 0)
+            if (operation.SucceededRows != initialNames.Length || operation.FailedRows != 0 || operation.SkippedRows != 0)
                 throw new InvalidOperationException("MySQL durable row outcome counts are inconsistent after recovery.");
+            Console.Error.WriteLine("EmployeeImportF1Checkpoint=post_recovery_durable_counts_verified");
             var history = await execution.GetHistoryAsync(1, 50, ct);
             if (!history.Succeeded || history.Value!.TotalCount == 0 || history.Value.Items.All(x => x.OperationId != prepared.Value.OperationId))
                 throw new InvalidOperationException("Completed import is missing from tenant history.");
+            await checkpoints.CompleteAsync();
+            await checkpoints.BeginAsync("post_recovery_http_status");
+            Console.Error.WriteLine("EmployeeImportF1Checkpoint=post_recovery_history_verified");
 
             var httpStatus = await recoveryClient.GetAsync($"/api/employees/bulk-upload/{prepared.Value.OperationId:D}", ct);
             var httpStatusBody = await httpStatus.Content.ReadAsStringAsync(ct);
@@ -570,6 +637,9 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                 throw new InvalidOperationException("Tenant-scoped status API failed or exposed a synthetic sensitive identifier.");
             var httpHistory = await recoveryClient.GetAsync("/api/employees/bulk-upload/history?page=1&pageSize=20", ct);
             if (!httpHistory.IsSuccessStatusCode) throw new InvalidOperationException("Tenant-scoped import history API failed.");
+            await checkpoints.CompleteAsync();
+            await checkpoints.BeginAsync("post_recovery_foreign_http");
+            Console.Error.WriteLine("EmployeeImportF1Checkpoint=post_recovery_http_status_verified");
             using (var foreignTenantClient = recoveryHost.CreateClientFor(shard.Host))
             {
                 foreignTenantClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",
@@ -579,6 +649,9 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                 if (foreignTenantResponse.IsSuccessStatusCode)
                     throw new InvalidOperationException("A foreign tenant token read the run-owned import status through HTTP.");
             }
+            await checkpoints.CompleteAsync();
+            await checkpoints.BeginAsync("post_recovery_cross_tenant");
+            Console.Error.WriteLine("EmployeeImportF1Checkpoint=post_recovery_foreign_http_rejected");
 
             var otherTenant = new TestTenantContext(Guid.NewGuid(), Guid.NewGuid());
             await using (var otherTenantDb = CreateTenantContext(c, c.TenantDatabase, otherTenant))
@@ -587,11 +660,60 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
                 var crossTenantRead = await otherPersistence.GetAsync(prepared.Value.OperationId, ct);
                 if (crossTenantRead.Succeeded) throw new InvalidOperationException("A different tenant resolved this import operation.");
             }
+            await checkpoints.CompleteAsync();
+            await checkpoints.BeginAsync("post_recovery_host_disposal");
+            Console.Error.WriteLine("EmployeeImportF1Checkpoint=post_recovery_cross_tenant_read_rejected");
             recoveryHost.Dispose();
             concurrentHost.Dispose();
+            await checkpoints.CompleteAsync();
 
-            var largeImport = await VerifyTenThousandRowScenarioAsync(c, db, execution, shardDescriptor, tenantId, seededUser,
+            if (tenRowScenario)
+            {
+                await checkpoints.BeginAsync("ten_row_employee_master_api");
+                using var masterHost = new EmployeeImportF1ApiFactory(c, workerEnabled: false);
+                using var masterClient = masterHost.CreateClientFor(shard.Host);
+                masterClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",
+                    TestTokens.Create(seededUser, tenantId, shard.TenantCode,
+                        permissions: [Permissions.Employee.View, Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
+                var masterResponse = await masterClient.GetAsync("/api/employees?page=1&pageSize=100", ct);
+                var masterBody = await masterResponse.Content.ReadAsStringAsync(ct);
+                if (!masterResponse.IsSuccessStatusCode || initialNames.Any(name => !masterBody.Contains(name, StringComparison.Ordinal)))
+                    throw new InvalidOperationException("The ten-row employees API did not expose every created employee.");
+                await checkpoints.CompleteAsync();
+
+                await checkpoints.BeginAsync("ten_row_repeated_upload");
+                using var repeatedInput = new MemoryStream(bytes, writable: false);
+                var repeated = await execution.PrepareAsync(repeatedInput, "synthetic-f1.xlsx", ct);
+                var repeatedErrors = repeated.Errors ?? [];
+                var existingOperationId = repeatedErrors
+                    .Where(error => error.Field == "existingOperationId")
+                    .Select(error => Guid.TryParse(error.Message, out var id) ? id : Guid.Empty)
+                    .FirstOrDefault();
+                var idempotent = repeated.Succeeded
+                    ? repeated.Value!.OperationId == prepared.Value.OperationId
+                    : repeated.Status == ResultStatus.Conflict && existingOperationId == prepared.Value.OperationId;
+                var operationCount = await db.EmployeeImportOperations.IgnoreQueryFilters()
+                    .CountAsync(x => x.TenantId == tenantId && x.TotalRows == initialNames.Length, ct);
+                var employeeCount = await db.Employees.IgnoreQueryFilters()
+                    .CountAsync(x => x.TenantId == tenantId && initialNames.Contains(x.FirstName), ct);
+                if (!idempotent || operationCount != 1 || employeeCount != initialNames.Length)
+                {
+                    var errorShape = string.Join(",", repeatedErrors.Select(error =>
+                        $"{error.Field}:{(Guid.TryParse(error.Message, out _) ? "guid" : "text")}"));
+                    throw new InvalidOperationException(
+                        $"F1_TEN_ROW_REPEAT_DIAGNOSTIC status={repeated.Status}; succeeded={repeated.Succeeded}; " +
+                        $"errorShape={errorShape}; existingOperationIdMatch={existingOperationId == prepared.Value.OperationId}; " +
+                        $"operationCount={operationCount}; employeeCount={employeeCount}; sameWorkbookBytes=true; " +
+                        $"sameTenant=true; sameAuthenticatedUser=true");
+                }
+                await checkpoints.CompleteAsync();
+                return (initialNames.Length, initialNames.Length);
+            }
+
+            await checkpoints.BeginAsync("ten_thousand_row_scenario");
+            var largeImport = await VerifyTenThousandRowScenarioAsync(c, db, execution, validation, shardDescriptor, tenantId, seededUser,
                 shard, tenant, template.Value!, department, designation, ct);
+            await checkpoints.CompleteAsync();
 
             // A runtime failure after a prior row committed must retain that success and close later rows as skipped.
             var partialNames = new[] { $"SyntheticPartialOk{RandomNumberGenerator.GetInt32(1000, 9999)}", $"SyntheticPartialFail{RandomNumberGenerator.GetInt32(1000, 9999)}" };
@@ -869,6 +991,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         var workbook = new XLWorkbook(new MemoryStream(templateBytes, writable: false));
         try
         {
+            LegacyEmployeeImportWorkbook.RestoreInputHeaders(workbook);
             var sheet = workbook.Worksheet("Employees");
             var columns = sheet.Row(1).CellsUsed().ToDictionary(x => x.GetString(), x => x.Address.ColumnNumber);
             var requiredHeaders = new[]
@@ -912,21 +1035,95 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
     private static async Task ConfirmOverHttpAsync(EmployeeImportMySqlAcceptanceConfiguration c, ShardDescriptor shard,
         Guid tenantId, Guid userId, EmployeeBulkImportPreparationDto prepared, CancellationToken cancellationToken)
     {
-        using var host = new EmployeeImportF1ApiFactory(c, workerEnabled: false);
-        using var client = host.CreateClientFor(shard.Host);
-        client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",
-            TestTokens.Create(userId, tenantId, shard.TenantCode,
-                permissions: [Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        using var response = await client.PostAsJsonAsync("/api/employees/bulk-upload/confirm",
-            new { operationId = prepared.OperationId, confirmationToken = prepared.ConfirmationToken, confirm = true }, timeout.Token);
-        if (response.StatusCode != HttpStatusCode.Accepted)
-            throw new InvalidOperationException("The real API confirmation endpoint did not return HTTP 202 Accepted.");
-        using var replay = await client.PostAsJsonAsync("/api/employees/bulk-upload/confirm",
-            new { operationId = prepared.OperationId, confirmationToken = prepared.ConfirmationToken, confirm = true }, timeout.Token);
-        if (replay.StatusCode == HttpStatusCode.Accepted)
-            throw new InvalidOperationException("The real API accepted a replayed one-use confirmation token.");
+        var phase = "host_create";
+        try
+        {
+            using var host = new EmployeeImportF1ApiFactory(c, workerEnabled: false);
+            phase = "client_create";
+            using var client = host.CreateClientFor(shard.Host);
+            client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",
+                TestTokens.Create(userId, tenantId, shard.TenantCode,
+                    permissions: [Permissions.Employee.Import, Permissions.Employee.Create, Permissions.EmployeeSensitive.Edit]));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            phase = "confirm_request";
+            HttpResponseMessage response;
+
+            try
+            {
+                response = await client.PostAsJsonAsync("/api/employees/bulk-upload/confirm",
+                    new { operationId = prepared.OperationId, confirmationToken = prepared.ConfirmationToken, confirm = true }, timeout.Token);
+            }
+            catch (OperationCanceledException exception) when (timeout.IsCancellationRequested)
+            {
+                throw new TimeoutException("HTTP_CONFIRMATION_TIMEOUT", exception);
+            }
+            catch (HttpRequestException exception)
+            {
+                throw new InvalidOperationException("HTTP_CONFIRMATION_REQUEST_FAILED", exception);
+            }
+            phase = "confirm_response";
+            using (response)
+            {
+                if (response.StatusCode != HttpStatusCode.Accepted)
+                {
+                    var category = await SafeApiFailureCategoryAsync(response);
+                    throw new InvalidOperationException($"HTTP_CONFIRMATION_STATUS_{(int)response.StatusCode}_{category}");
+                }
+            }
+            phase = "replay_request";
+            using var replay = await client.PostAsJsonAsync("/api/employees/bulk-upload/confirm",
+                new { operationId = prepared.OperationId, confirmationToken = prepared.ConfirmationToken, confirm = true }, timeout.Token);
+            phase = "replay_response";
+            if (replay.StatusCode == HttpStatusCode.Accepted)
+                throw new InvalidOperationException("HTTP_CONFIRMATION_REPLAY_ACCEPTED");
+        }
+        catch (TimeoutException)
+        {
+            throw;
+        }
+        catch (InvalidOperationException exception) when (exception.Message.StartsWith("HTTP_CONFIRMATION_", StringComparison.Ordinal))
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            throw new InvalidOperationException($"HTTP_CONFIRMATION_PHASE_{phase}_{exception.GetType().Name}", exception);
+        }
+    }
+
+    private static async Task<string> SafeApiFailureCategoryAsync(HttpResponseMessage response)
+    {
+        try
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            using var document = System.Text.Json.JsonDocument.Parse(body);
+            var message = document.RootElement.TryGetProperty("message", out var value)
+                ? value.GetString() ?? string.Empty
+                : string.Empty;
+            if (message.Contains("authenticated tenant and user", StringComparison.OrdinalIgnoreCase)) return "AUTHENTICATED_USER_CONTEXT";
+            if (message.Contains("tenant context", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("tenant id", StringComparison.OrdinalIgnoreCase)) return "TENANT_ID_REQUIRED";
+            if (message.Contains("savechanges", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("saving changes", StringComparison.OrdinalIgnoreCase)) return "DATABASE_SAVE";
+            if (message.Contains("catalog", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("resolve", StringComparison.OrdinalIgnoreCase)) return "CATALOG_RESOLUTION";
+            if (message.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("authorized", StringComparison.OrdinalIgnoreCase)) return "AUTHORIZATION";
+            if (message.Contains("tenant", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("workspace", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("shard", StringComparison.OrdinalIgnoreCase)) return "TENANT_CONTEXT";
+            if (message.Contains("saving", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("database", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("update", StringComparison.OrdinalIgnoreCase)) return "SAVE_FAILURE";
+            if (message.Contains("operation", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("confirmation", StringComparison.OrdinalIgnoreCase)) return "CONFIRMATION_SERVICE";
+            return "UNHANDLED";
+        }
+        catch
+        {
+            return "UNREADABLE_ERROR_ENVELOPE";
+        }
     }
 
     private static async Task<EmployeeImportOperationState> ReadOperationStateAsync(EmployeeImportMySqlAcceptanceConfiguration c,
@@ -1042,6 +1239,7 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         EmployeeImportMySqlAcceptanceConfiguration c,
         HrmsDbContext db,
         IEmployeeBulkImportExecutionService execution,
+        EmployeeBulkUploadValidationService validation,
         ShardDescriptor shardDescriptor,
         Guid tenantId,
         Guid seededUser,
@@ -1058,13 +1256,30 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         using var workbook = new XLWorkbook(new MemoryStream(templateBytes));
         var sheet = workbook.Worksheet("Employees");
         var columns = sheet.Row(1).CellsUsed().ToDictionary(x => x.GetString(), x => x.Address.ColumnNumber);
-        AddSyntheticRows(sheet, columns, department, designation, firstNames, 10_000);
+        // Keep the Aadhaar generator at a five-digit seed so the final six-digit row suffix
+        // remains exactly 12 digits through row 10,000.
+        AddSyntheticRows(sheet, columns, department, designation, firstNames, 0);
         using var stream = new MemoryStream();
         workbook.SaveAs(stream);
-        using var input = new MemoryStream(stream.ToArray(), writable: false);
+        var workbookBytes = stream.ToArray();
+        using var validationInput = new MemoryStream(workbookBytes, writable: false);
+        var validationResult = await validation.ValidateAsync(validationInput, ct);
+        if (!validationResult.Succeeded || validationResult.Value!.InvalidRows != 0)
+        {
+            var invalid = validationResult.Value?.Rows
+                .Where(row => row.Status == "Invalid")
+                .SelectMany(row => row.Issues.Select(issue => $"{row.RowNumber}:{issue.FieldName}:{issue.ErrorCode}"))
+                .Take(8)
+                .ToArray() ?? [];
+            throw new InvalidOperationException($"F1_10K_VALIDATE_{validationResult.Status}_{validationResult.Value?.InvalidRows ?? -1}_{string.Join(',', invalid)}");
+        }
+        using var input = new MemoryStream(workbookBytes, writable: false);
         var prepared = await execution.PrepareAsync(input, "synthetic-10000-f1.xlsx", ct);
         if (!prepared.Succeeded || prepared.Value!.TotalRows != totalRows)
-            throw new InvalidOperationException("The dedicated 10,000-row workbook did not prepare as exactly 10,000 valid rows.");
+        {
+            var fields = string.Join('|', prepared.Errors.Select(error => error.Field).Where(field => !string.IsNullOrWhiteSpace(field)).Distinct(StringComparer.Ordinal));
+            throw new InvalidOperationException($"F1_10K_PREPARE_{prepared.Status}_{prepared.Value?.TotalRows ?? 0}_{fields}");
+        }
 
         await ConfirmOverHttpAsync(c, shardDescriptor, tenantId, seededUser, prepared.Value, ct);
         var failureInterceptor = new FailEmployeeSaveInterceptor(failedNames);
@@ -1158,15 +1373,21 @@ public sealed class EmployeeImportMySqlAcceptanceRunner
         new(new DbContextOptionsBuilder<HrmsDbContext>().UseMySQL(Connection(c, db), x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlMigrations")).Options,
             tenant ?? new TestTenantContext());
     private static HrmsCatalogDbContext CreateCatalogContext(EmployeeImportMySqlAcceptanceConfiguration c, string db) =>
-        new(new DbContextOptionsBuilder<HrmsCatalogDbContext>().UseMySQL(Connection(c, db), x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlCatalogMigrations")).Options);
+        new(new DbContextOptionsBuilder<HrmsCatalogDbContext>().UseMySQL(ApplicationConnection(c, db), x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlCatalogMigrations")).Options);
     private static string Connection(EmployeeImportMySqlAcceptanceConfiguration c, string db)
-        => EmployeeImportMySqlCredentialAdapter.Connection(c, db);
+        => ApplicationConnection(c, db);
+    private static string ApplicationConnection(EmployeeImportMySqlAcceptanceConfiguration c, string db)
+        => EmployeeImportMySqlCredentialAdapter.ApplicationConnection(c, db);
     private static async Task<MySqlConnection> OpenAdminAsync(EmployeeImportMySqlAcceptanceConfiguration c, CancellationToken ct)
     {
         var connection = new MySqlConnection(EmployeeImportMySqlCredentialAdapter.Connection(c, "mysql"));
         await connection.OpenAsync(ct);
         return connection;
     }
+    private static Task<MySqlConnection> OpenInspectionAsync(EmployeeImportMySqlAcceptanceConfiguration c, CancellationToken ct) =>
+        c.DatabaseMode == EmployeeImportDatabaseMode.AdoptExistingEmpty
+            ? OpenAsync(ApplicationConnection(c, "mysql"), ct)
+            : OpenAdminAsync(c, ct);
     private static Task<MySqlConnection> OpenDatabaseAsync(EmployeeImportMySqlAcceptanceConfiguration c, string db, CancellationToken ct) => OpenAsync(Connection(c, db), ct);
     private static async Task<MySqlConnection> OpenAsync(string value, CancellationToken ct) { var connection = new MySqlConnection(value); await connection.OpenAsync(ct); return connection; }
     private static async Task<object?> ScalarAsync(MySqlConnection connection, string sql, CancellationToken ct) { await using var command = connection.CreateCommand(); command.CommandText = sql; return await command.ExecuteScalarAsync(ct); }

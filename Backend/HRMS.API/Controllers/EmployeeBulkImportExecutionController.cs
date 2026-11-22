@@ -4,6 +4,7 @@ using HRMS.Application.Abstractions;
 using HRMS.Application.Common;
 using HRMS.Application.DTOs.Employees;
 using HRMS.Domain.Authorization;
+using HRMS.Domain.Enums;
 using Microsoft.AspNetCore.Mvc;
 
 namespace HRMS.API.Controllers;
@@ -14,12 +15,11 @@ public sealed class EmployeeBulkImportExecutionController(IEmployeeBulkImportExe
 {
     [HttpPost("prepare")]
     [HasPermission(Permissions.Employee.Import)]
-    [HasPermission(Permissions.Employee.Create)]
     [HasPermission(Permissions.EmployeeSensitive.Edit)]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(IEmployeeBulkUploadValidationService.MaximumFileBytes)]
     [RequestFormLimits(MultipartBodyLengthLimit = IEmployeeBulkUploadValidationService.MaximumFileBytes)]
-    public async Task<ActionResult<ApiResponse<EmployeeBulkImportPreparationDto>>> Prepare([FromForm] IFormFile? file, CancellationToken cancellationToken)
+    public async Task<ActionResult<ApiResponse<EmployeeBulkImportPreparationDto>>> Prepare([FromForm] IFormFile? file, [FromForm] EmployeeImportMode mode = EmployeeImportMode.CreateOnly, CancellationToken cancellationToken = default)
     {
         Response.Headers.CacheControl = "no-store";
         if (file is null || file.Length == 0) return BadRequest(new ApiResponse { Message = "An XLSX workbook is required." });
@@ -28,12 +28,11 @@ public sealed class EmployeeBulkImportExecutionController(IEmployeeBulkImportExe
         if (!string.Equals(Path.GetExtension(file.FileName), ".xlsx", StringComparison.OrdinalIgnoreCase))
             return BadRequest(new ApiResponse { Message = "Upload an .xlsx workbook." });
         await using var stream = file.OpenReadStream();
-        return (await imports.PrepareAsync(stream, file.FileName, cancellationToken)).ToActionResult();
+        return (await imports.PrepareAsync(stream, file.FileName, mode, cancellationToken)).ToActionResult();
     }
 
     [HttpPost("confirm")]
     [HasPermission(Permissions.Employee.Import)]
-    [HasPermission(Permissions.Employee.Create)]
     [HasPermission(Permissions.EmployeeSensitive.Edit)]
     [Consumes("application/json")]
     public async Task<ActionResult<ApiResponse<EmployeeBulkImportAcceptedDto>>> Confirm([FromBody] EmployeeBulkImportConfirmationRequest request, CancellationToken cancellationToken)

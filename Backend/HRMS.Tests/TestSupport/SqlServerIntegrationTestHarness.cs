@@ -33,14 +33,14 @@ public sealed class SqlServerIntegrationTestHarness : IAsyncLifetime
         if (!database.Contains("Test", StringComparison.OrdinalIgnoreCase) && !database.Contains("Integration", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException($"Integration test database '{database}' must contain 'Test' or 'Integration'.");
     }
 
-    public async Task InitializeAsync()
+    public async ValueTask InitializeAsync()
     {
         if (!IsConfigured) return;
         await using var context = CreateContext(new TestTenantContext());
         await context.Database.MigrateAsync();
     }
 
-    public Task DisposeAsync() => Task.CompletedTask;
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
     public HrmsDbContext CreateContext(ITenantContext tenantContext) =>
         IsConfigured

@@ -131,13 +131,17 @@ public sealed class EmployeeImportMigrationSafetyTests
     [Fact]
     public void Release_inventory_requires_both_employee_migrations_and_snapshot_objects()
     {
-        const string complete = "20261028043743_AddEmployeeImportPersistence 20261028052420_AddEmployeeImportClaimLease HrmsDbContextModelSnapshot EmployeeImportOperations EmployeeImportRows";
+        const string complete = "20261028043743_AddEmployeeImportPersistence 20261028052420_AddEmployeeImportClaimLease 20261118120000_AddEmployeeImportMode 20261119120000_AddEmployeeImportPreparedTarget HrmsDbContextModelSnapshot EmployeeImportOperations EmployeeImportRows";
         EmployeeImportMigrationGuard.ValidateReleaseMigrationInventory(complete);
 
         Assert.Throws<InvalidOperationException>(() => EmployeeImportMigrationGuard.ValidateReleaseMigrationInventory(
             complete.Replace("20261028052420_AddEmployeeImportClaimLease", "", StringComparison.Ordinal)));
         Assert.Throws<InvalidOperationException>(() => EmployeeImportMigrationGuard.ValidateReleaseMigrationInventory(
             complete.Replace("HrmsDbContextModelSnapshot", "", StringComparison.Ordinal)));
+        Assert.Throws<InvalidOperationException>(() => EmployeeImportMigrationGuard.ValidateReleaseMigrationInventory(
+            complete.Replace("20261118120000_AddEmployeeImportMode", "", StringComparison.Ordinal)));
+        Assert.Throws<InvalidOperationException>(() => EmployeeImportMigrationGuard.ValidateReleaseMigrationInventory(
+            complete.Replace("20261119120000_AddEmployeeImportPreparedTarget", "", StringComparison.Ordinal)));
     }
 
     [Theory]

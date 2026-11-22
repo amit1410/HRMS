@@ -50,9 +50,11 @@ describe('visibleNavItems', () => {
     expect(labels).not.toContain('Designations')
   })
 
-  it('shows Employee Bulk Upload only when all three backend workflow permissions are held', () => {
+  it('shows Employee Bulk Upload for Import and Sensitive Edit with either Create or Edit', () => {
     const required = [Permissions.employee.import, Permissions.employee.create, Permissions.employeeSensitive.edit]
     expect(visibleNavItems(canWith(...required)).map(item => item.label)).toContain('Employee Bulk Upload')
+    expect(visibleNavItems(canWith(Permissions.employee.import, Permissions.employee.edit, Permissions.employeeSensitive.edit))
+      .map(item => item.label)).toContain('Employee Bulk Upload')
     for (const omitted of required) {
       expect(visibleNavItems(canWith(...required.filter(permission => permission !== omitted))).map(item => item.label))
         .not.toContain('Employee Bulk Upload')

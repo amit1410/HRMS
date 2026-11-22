@@ -8,6 +8,7 @@ using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence;
 using HRMS.Infrastructure.Persistence.Seed;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -240,7 +241,14 @@ public class HrmsApiFactory : WebApplicationFactory<HRMS.API.Controllers.SystemC
     /// </summary>
     public HttpClient CreateClientFor(string host)
     {
-        var uri = new Uri(host);
+        if (string.IsNullOrWhiteSpace(host))
+            throw new ArgumentException("A tenant host is required.", nameof(host));
+
+        var uri = Uri.TryCreate(host, UriKind.Absolute, out var absolute)
+            ? absolute
+            : Uri.TryCreate($"http://{host}", UriKind.Absolute, out var loopbackHost)
+                ? loopbackHost
+                : throw new UriFormatException("The tenant host is not a valid absolute URL or host name.");
         var client = CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = uri });
         client.DefaultRequestHeaders.Host = uri.Host;
         return client;
@@ -256,7 +264,12 @@ public class HrmsApiFactory : WebApplicationFactory<HRMS.API.Controllers.SystemC
         builder.UseEnvironment(Environments.Development);
 
         builder.ConfigureAppConfiguration(configuration => ConfigureTestConfiguration(configuration));
-        builder.ConfigureTestServices(ConfigureTestServices);
+        builder.ConfigureTestServices(services =>
+        {
+            services.AddDataProtection().PersistKeysToFileSystem(
+                new DirectoryInfo(Path.Combine(_employeeImportStorageRoot, "test-key-ring")));
+            ConfigureTestServices(services);
+        });
 
         if (_remoteAddress is not null)
         {

@@ -48,7 +48,14 @@ export const refreshApi = axios.create({
  * where the refresh token sits, is already partitioned by page origin.
  */
 function currentBaseUrl(): string {
-  return resolveApiBaseUrl(apiOriginConfigFromEnv(import.meta.env), window.location.hostname)
+  // Keep each Vite environment property as a static access. Vite replaces static
+  // `import.meta.env.VITE_*` expressions at build time; passing the whole env object
+  // dynamically leaves an empty object in production bundles and silently falls back
+  // to localhost:5080.
+  return resolveApiBaseUrl(apiOriginConfigFromEnv({
+    VITE_API_BASE_URL: import.meta.env.VITE_API_BASE_URL,
+    VITE_API_ORIGIN_TEMPLATE: import.meta.env.VITE_API_ORIGIN_TEMPLATE,
+  }), window.location.hostname)
 }
 
 for (const instance of [api, refreshApi]) {

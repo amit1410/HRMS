@@ -22,9 +22,16 @@ public sealed class EmployeeImportPersistenceService(
     private static readonly Regex Email = new("[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex LongNumber = new("(?<![A-Z0-9])\\+?[0-9][0-9\\s().-]{6,}[0-9](?![A-Z0-9])", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    public async Task<Result<EmployeeImportOperation>> BeginPreparationAsync(
+    public Task<Result<EmployeeImportOperation>> BeginPreparationAsync(
         string workbookSha256, string confirmationTokenHash, int totalRows, Guid preparationLeaseId, string? fileName = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        BeginPreparationAsync(workbookSha256, confirmationTokenHash, totalRows, preparationLeaseId, fileName,
+            EmployeeImportMode.CreateOnly, cancellationToken);
+
+    public async Task<Result<EmployeeImportOperation>> BeginPreparationAsync(
+        string workbookSha256, string confirmationTokenHash, int totalRows, Guid preparationLeaseId, string? fileName,
+        EmployeeImportMode importMode, CancellationToken cancellationToken = default, DateTime? validationStartedAt = null,
+        IReadOnlyDictionary<int, Guid>? upsertTargets = null)
     {
         if (tenant.TenantId is not Guid tenantId || tenantId == Guid.Empty || tenant.UserId is not Guid userId || userId == Guid.Empty)
             return Result<EmployeeImportOperation>.Unauthorized("An authenticated tenant and user are required.");
@@ -32,6 +39,13 @@ public sealed class EmployeeImportPersistenceService(
             return Result<EmployeeImportOperation>.Invalid("hash", "Workbook and confirmation token hashes must be SHA-256 hex values.");
         if (totalRows < 1 || totalRows > _maximumEmployeeRows || preparationLeaseId == Guid.Empty)
             return Result<EmployeeImportOperation>.Invalid("totalRows", $"Import row count must be between 1 and {_maximumEmployeeRows:N0}.");
+        if (!Enum.IsDefined(importMode))
+            return Result<EmployeeImportOperation>.Invalid("importMode", "Import mode is not supported.");
+        if ((importMode == EmployeeImportMode.Upsert && upsertTargets is null) ||
+            (upsertTargets is not null && (importMode == EmployeeImportMode.CreateOnly ||
+                importMode == EmployeeImportMode.UpdateOnly && upsertTargets.Count != totalRows ||
+                upsertTargets.Any(x => x.Key < 2 || x.Key > totalRows + 1 || x.Value == Guid.Empty))))
+            return Result<EmployeeImportOperation>.Invalid("rows", "A valid employee row plan is required for this import mode.");
 
         var now = clock.GetUtcNow().UtcDateTime;
         var operationId = Guid.NewGuid();
@@ -50,15 +64,17 @@ public sealed class EmployeeImportPersistenceService(
         {
             Id = operationId,
             ImportBatchId = batch.Id,
+            ImportMode = importMode,
             TenantId = tenantId,
             WorkbookSha256 = workbookSha256.ToLowerInvariant(),
             ConfirmationTokenHash = confirmationTokenHash.ToLowerInvariant(),
             InitiatedByUserId = userId,
-            PreparedAtUtc = now,
+            PreparedAtUtc = validationStartedAt ?? now,
             TotalRows = totalRows,
             Rows = Enumerable.Range(2, totalRows).Select(row => new EmployeeImportRow
             {
-                Id = Guid.NewGuid(), TenantId = tenantId, OperationId = operationId, ExcelRowNumber = row
+                Id = Guid.NewGuid(), TenantId = tenantId, OperationId = operationId, ExcelRowNumber = row,
+                PreparedTargetEmployeeId = upsertTargets?.TryGetValue(row, out var targetId) == true ? targetId : null
             }).ToList()
         };
         if (!operation.BeginArtifactPreparation(preparationLeaseId, now, TimeSpan.FromMinutes(10)))
@@ -77,8 +93,22 @@ public sealed class EmployeeImportPersistenceService(
         }
     }
 
+    public async Task<Result<EmployeeImportOperation?>> FindByWorkbookHashAsync(
+        string workbookSha256, CancellationToken cancellationToken = default)
+    {
+        if (!TryTenant(out var tenantId))
+            return Result<EmployeeImportOperation?>.Unauthorized("An authenticated tenant is required.");
+        if (!IsHash(workbookSha256))
+            return Result<EmployeeImportOperation?>.Invalid("hash", "Workbook identity is invalid.");
+
+        var operation = await db.EmployeeImportOperations.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.WorkbookSha256 == workbookSha256.ToLowerInvariant(), cancellationToken);
+        return Result<EmployeeImportOperation?>.Success(operation);
+    }
+
     public async Task<Result<EmployeeImportOperation>> ResumePreparationAsync(
-        string workbookSha256, string confirmationTokenHash, Guid preparationLeaseId, CancellationToken cancellationToken = default)
+        string workbookSha256, string confirmationTokenHash, Guid preparationLeaseId, CancellationToken cancellationToken = default,
+        EmployeeImportMode importMode = EmployeeImportMode.CreateOnly)
     {
         if (!TryTenant(out var tenantId) || tenant.UserId is not Guid userId || userId == Guid.Empty)
             return Result<EmployeeImportOperation>.Unauthorized("An authenticated tenant and user are required.");
@@ -87,7 +117,7 @@ public sealed class EmployeeImportPersistenceService(
         var operation = await db.EmployeeImportOperations.FirstOrDefaultAsync(
             x => x.TenantId == tenantId && x.WorkbookSha256 == workbookSha256.ToLowerInvariant(), cancellationToken);
         if (operation is null) return Result<EmployeeImportOperation>.NotFound("An interrupted preparation was not found.");
-        if (operation.InitiatedByUserId != userId ||
+        if (operation.ImportMode != importMode || operation.InitiatedByUserId != userId ||
             !operation.AcquireArtifactPreparationLease(preparationLeaseId, confirmationTokenHash.ToLowerInvariant(),
                 clock.GetUtcNow().UtcDateTime, TimeSpan.FromMinutes(10)))
             return Result<EmployeeImportOperation>.Conflict(
