@@ -926,6 +926,41 @@ a:hover {
   margin-top: var(--space-1);
 }
 
+.master-dropdown-with-button .input {
+  padding-right: 4rem;
+}
+
+.master-dropdown-toggle {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 2rem;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.master-dropdown-toggle:disabled {
+  color: var(--color-text-subtle);
+  cursor: default;
+}
+
+.master-dropdown-with-button .supervisor-field-clear {
+  right: 2rem;
+  font-size: 1rem;
+}
+
+.master-dropdown-with-button .supervisor-field-list {
+  position: absolute;
+  inset: 100% 0 auto;
+}
+
+.master-dropdown-status {
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-subtle);
+  font-size: var(--text-sm);
+}
+
 .supervisor-field-option {
   display: flex;
   align-items: center;

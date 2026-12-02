@@ -29,6 +29,7 @@ export interface MasterDropdownProps {
   /** Include inactive saved values in the lookup while preventing new inactive selection. */
   includeInactive?: boolean
   allowInactiveSelection?: boolean
+  showDropdownButton?: boolean
 }
 
 function defaultFormat(item: MasterLookup): string {
@@ -52,6 +53,7 @@ export function MasterDropdown({
   disabled,
   includeInactive = false,
   allowInactiveSelection = false,
+  showDropdownButton = false,
 }: MasterDropdownProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -142,6 +144,7 @@ export function MasterDropdown({
   }, [parentId])
 
   const displayValue = open ? query : selectedLabel
+  const listId = `${id}-options`
   const hintId = hint ? `${id}-hint` : undefined
   const errorId = error ? `${id}-error` : undefined
   const describedBy = [errorId, hintId].filter(Boolean).join(' ') || undefined
@@ -154,7 +157,7 @@ export function MasterDropdown({
           <span className="field-required" aria-hidden="true">*</span>
         )}
       </label>
-      <div className="supervisor-field">
+      <div className={showDropdownButton ? 'supervisor-field master-dropdown-with-button' : 'supervisor-field'}>
         <input
           ref={inputRef}
           id={id}
@@ -165,13 +168,17 @@ export function MasterDropdown({
           placeholder={isLoading ? 'Loading...' : (displayError ? 'Unable to load options' : (placeholder ?? 'Search...'))}
           onChange={handleInputChange}
           onFocus={() => setOpen(true)}
+          onClick={showDropdownButton ? () => setOpen(true) : undefined}
           onBlur={() => setTimeout(() => setOpen(false), 150)}
           onKeyDown={handleKeyDown}
           required={required}
           disabled={disabled}
           aria-invalid={error ? true : undefined}
           aria-describedby={describedBy}
+          role={showDropdownButton ? 'combobox' : undefined}
           aria-expanded={open}
+          aria-controls={showDropdownButton && open ? listId : undefined}
+          aria-activedescendant={showDropdownButton && open && visible[highlightIndex] ? `${listId}-${highlightIndex}` : undefined}
           aria-autocomplete="list"
           autoComplete="off"
         />
@@ -180,16 +187,43 @@ export function MasterDropdown({
             type="button"
             className="supervisor-field-clear"
             onClick={clearSelection}
+            disabled={disabled}
             aria-label="Clear selection"
           >
             &times;
           </button>
         )}
-        {open && visible.length > 0 && (
-          <div ref={listRef} className="supervisor-field-list" role="listbox">
+        {showDropdownButton && (
+          <button
+            type="button"
+            className="master-dropdown-toggle"
+            aria-label={`${open ? 'Hide' : 'Show'} ${label} options`}
+            aria-expanded={open}
+            aria-controls={open ? listId : undefined}
+            disabled={disabled}
+            tabIndex={-1}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => {
+              setQuery('')
+              setHighlightIndex(-1)
+              if (!open) inputRef.current?.focus()
+              setOpen(!open)
+            }}
+          >
+            <span aria-hidden="true">▾</span>
+          </button>
+        )}
+        {open && (showDropdownButton || visible.length > 0) && (
+          <div ref={listRef} id={listId} className="supervisor-field-list" role="listbox" aria-label={label}>
+            {visible.length === 0 && (
+              <div className="master-dropdown-status" role="status">
+                {isLoading ? 'Loading options…' : displayError ? 'Unable to load options' : 'No options found'}
+              </div>
+            )}
             {visible.map((option, index) => (
               <div
                 key={option.value}
+                id={`${listId}-${index}`}
                 role="option"
                 aria-selected={option.value === value}
                 className={`supervisor-field-option${index === highlightIndex ? ' highlighted' : ''}${option.value === value ? ' selected' : ''}`}

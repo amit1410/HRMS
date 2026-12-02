@@ -105,6 +105,28 @@ describe('LeavePolicyConfigurationSections', () => {
     expect(screen.queryByText('Applicability Group 2')).not.toBeInTheDocument()
   })
 
+  it('opens tenant master options without typing and filters LOB after choosing a Holding Company', async () => {
+    const company = { id: 'holding-1', code: 'HC', name: 'Holding Company One', isActive: true }
+    const lob = { id: 'lob-1', code: 'LOB', name: 'Business One', isActive: true }
+    stub.on('get', '/api/master-data/holding-companies', () => ({ data: ok([company]) }))
+    stub.on('get', '/api/master-data/lines-of-business', config => ({
+      data: ok(config.params?.parentId === company.id ? [lob] : []),
+    }))
+
+    renderSections()
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '+ Add Applicability Group' }))
+    expect(screen.getByRole('button', { name: 'Show LOB options' })).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Show Holding Company options' }))
+    await user.click(await screen.findByRole('option', { name: 'HC - Holding Company One' }))
+    expect(screen.getByRole('combobox', { name: 'Holding Company' })).toHaveValue('HC - Holding Company One')
+
+    await user.click(screen.getByRole('button', { name: 'Show LOB options' }))
+    await user.click(await screen.findByRole('option', { name: 'LOB - Business One' }))
+    expect(screen.getByRole('combobox', { name: 'LOB' })).toHaveValue('LOB - Business One')
+  })
+
   it('is read-only for PolicyView and keeps persisted configuration visible', async () => {
     const group = { id: 'group-1', gender: null, holdingCompanyId: null, lobId: null, organisationId: null, departmentId: null, subDepartmentId: null, sectionId: null, subSectionId: null, functionId: null, subFunctionId: null, gradeId: null, designationId: null, employeeTypeId: null, countryLocationId: null, workLocationId: null, costCenterId: null }
     renderSections([Permissions.leave.policyView], [group])
