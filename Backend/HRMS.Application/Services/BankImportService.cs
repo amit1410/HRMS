@@ -1,6 +1,9 @@
 using System.Globalization;
 using System.Text;
+using System.Xml;
 using ClosedXML.Excel;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Spreadsheet;
 using FluentValidation;
 using HRMS.Application.Abstractions;
 using HRMS.Application.Common;
@@ -80,7 +83,7 @@ public sealed class BankImportService : IBankImportService
         {
             rows = extension switch
             {
-                ".xlsx" => ParseXlsx(file),
+                ".xlsx" => await ParseXlsxAsync(file, ct),
                 ".csv" => await ParseCsvAsync(file, ct),
                 _ => throw new InvalidDataException("Only .csv and .xlsx files are accepted.")
             };
@@ -348,9 +351,14 @@ public sealed class BankImportService : IBankImportService
         return rows;
     }
 
-    private static List<BankImportRow> ParseXlsx(Stream stream)
+    private static async Task<List<BankImportRow>> ParseXlsxAsync(Stream stream, CancellationToken ct)
     {
-        using var workbook = new XLWorkbook(stream);
+        using var copy = new MemoryStream();
+        await stream.CopyToAsync(copy, ct);
+        if (copy.Length > MaxBytes)
+            throw new InvalidDataException("File exceeds the 5 MB limit.");
+
+        using var workbook = OpenBankWorkbook(copy);
         var worksheet = workbook.Worksheets.FirstOrDefault()
             ?? throw new InvalidDataException("The workbook has no worksheets.");
         var used = worksheet.RangeUsed();
@@ -383,6 +391,46 @@ public sealed class BankImportService : IBankImportService
         }
 
         return rows;
+    }
+
+    private static XLWorkbook OpenBankWorkbook(MemoryStream copy)
+    {
+        try
+        {
+            copy.Position = 0;
+            try
+            {
+                return new XLWorkbook(copy);
+            }
+            catch (InvalidOperationException ex) when (
+                ex.Message.EndsWith(" overlaps with the worksheet's autofilter.", StringComparison.Ordinal))
+            {
+                // Worksheet filters only affect display. Drop them from the import copy when
+                // ClosedXML cannot load a sheet with both a worksheet filter and an Excel table.
+                // Keep table definitions because formulas can refer to them.
+                copy.Position = 0;
+                using (var document = SpreadsheetDocument.Open(copy, isEditable: true))
+                {
+                    foreach (var part in document.WorkbookPart!.WorksheetParts)
+                    {
+                        var filter = part.Worksheet.GetFirstChild<AutoFilter>();
+                        if (filter is not null && part.TableDefinitionParts.Any())
+                        {
+                            filter.Remove();
+                            part.Worksheet.Save();
+                        }
+                    }
+                }
+                copy.Position = 0;
+                return new XLWorkbook(copy);
+            }
+        }
+        catch (Exception ex) when (ex is OpenXmlPackageException or XmlException or IOException
+            or InvalidOperationException or ArgumentException or FormatException or NotSupportedException)
+        {
+            // Library diagnostics may include workbook details. Return an actionable file error.
+            throw new InvalidDataException("Could not read the XLSX workbook. Save it as an Excel .xlsx file or export the bank worksheet as UTF-8 CSV, then upload it again.");
+        }
     }
 
     private static BankImportRow BuildRow(int rowNumber, Func<string, string> cell)

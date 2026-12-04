@@ -1,14 +1,22 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
-import { activatePlatformTenant, createPlatformTenant, deactivatePlatformTenant, listPlatformTenants, resetTenantAdminPassword, retryPlatformTenant, updatePlatformTenant, type CreatePlatformTenantRequest, type PlatformTenant, type ResetTenantAdminPasswordResponse, type RetryPlatformTenantRequest } from '../../api/platformTenants.ts'
+import { flushSync } from 'react-dom'
+import { activatePlatformTenant, createPlatformTenant, deactivatePlatformTenant, listPlatformTenants, resetTenantAdminPassword, retryPlatformTenant, updatePlatformTenant, type CreatePlatformTenantRequest, type PlatformTenant, type PlatformTenantOnboardingResult, type ResetTenantAdminPasswordResponse, type RetryPlatformTenantRequest } from '../../api/platformTenants.ts'
 import { toApiError } from '../../api/errors.ts'
 import { usePlatformAuth } from '../../auth/PlatformAuthProvider.tsx'
 import { PlatformPermissions } from '../../auth/platformPermissions.ts'
+import { Modal } from '../../components/Modal.tsx'
 import { PageHeader } from '../../components/PageHeader.tsx'
 import { Spinner } from '../../components/Spinner.tsx'
 import { initials } from '../../lib/format.ts'
 
 const initialForm: CreatePlatformTenantRequest = { tenantName: '', tenantCode: '', host: '', databaseProvider: 'MySql', shardKey: '', email: '', phone: '', address: '', firstName: '', lastName: '', initialAdminEmail: '' }
 const initialRetry: RetryPlatformTenantRequest = { firstName: '', lastName: '', initialAdminEmail: '' }
+
+interface InitialAdminCredentials {
+  tenantName: string
+  email: string
+  password: string
+}
 
 function localTenantUrl(host: string): string { const url = new URL(window.location.href); url.hostname = host; return url.toString().replace(/\/$/, '') }
 
@@ -21,6 +29,7 @@ export function PlatformTenantsPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [created, setCreated] = useState<PlatformTenant | null>(null)
+  const [initialAdmin, setInitialAdmin] = useState<InitialAdminCredentials | null>(null)
   const [editing, setEditing] = useState<PlatformTenant | null>(null)
   const [editHost, setEditHost] = useState('')
   const [editName, setEditName] = useState('')
@@ -41,6 +50,14 @@ export function PlatformTenantsPage() {
     if (!can(PlatformPermissions.view)) return
     void listPlatformTenants().then(setTenants).catch((reason) => setError(toApiError(reason).message)).finally(() => setLoading(false))
   }, [can])
+
+  useEffect(() => {
+    if (!initialAdmin) return
+    // Clear the dialog before the browser can keep this document in its back/forward cache.
+    const clearOnPageHide = () => flushSync(() => setInitialAdmin(null))
+    window.addEventListener('pagehide', clearOnPageHide)
+    return () => window.removeEventListener('pagehide', clearOnPageHide)
+  }, [initialAdmin])
 
   useEffect(() => {
     const overlayOpen = inspecting !== null || editing !== null
@@ -69,9 +86,43 @@ export function PlatformTenantsPage() {
   }), [search, statusFilter, tenants])
 
   function replaceTenant(updated: PlatformTenant) { setTenants((current) => current.map((tenant) => tenant.id === updated.id ? updated : tenant)) }
+
+  function acceptOnboardingResult(result: PlatformTenantOnboardingResult, requestedAdminEmail: string): PlatformTenant {
+    const { developmentTemporaryPassword, initialAdminEmail, ...tenant } = result
+    if (developmentTemporaryPassword) {
+      setInitialAdmin({
+        tenantName: tenant.tenantName,
+        email: initialAdminEmail ?? requestedAdminEmail,
+        password: developmentTemporaryPassword,
+      })
+    }
+    return tenant
+  }
+
   async function submit(event: FormEvent) {
-    event.preventDefault(); setError(''); setMessage(''); setCreated(null); setSaving(true)
-    try { const tenant = await createPlatformTenant({ ...form, tenantCode: form.tenantCode.toUpperCase(), host: form.host.toLowerCase(), shardKey: form.shardKey.toLowerCase() }); setTenants((current) => [...current, tenant].sort((a, b) => a.tenantCode.localeCompare(b.tenantCode))); setCreated(tenant); setMessage('Tenant created successfully'); setForm(initialForm) } catch (reason) { const apiError = toApiError(reason); setError(apiError.message.includes('TenantCode is already in use') ? 'A tenant with this code already exists in Inactive state. Use Retry Provisioning instead of creating another tenant.' : apiError.message) } finally { setSaving(false) }
+    event.preventDefault()
+    if (saving) return
+    setError('')
+    setMessage('')
+    setCreated(null)
+    setInitialAdmin(null)
+    setSaving(true)
+    try {
+      const result = await createPlatformTenant({ ...form, tenantCode: form.tenantCode.toUpperCase(), host: form.host.toLowerCase(), shardKey: form.shardKey.toLowerCase() })
+      const tenant = acceptOnboardingResult(result, form.initialAdminEmail)
+      setTenants((current) => [...current.filter((item) => item.id !== tenant.id), tenant].sort((a, b) => a.tenantCode.localeCompare(b.tenantCode)))
+      setCreated(tenant)
+      setMessage('Tenant created successfully')
+      setForm(initialForm)
+    } catch (reason) {
+      const failure = toApiError(reason)
+      setError(failure.message)
+      if (failure.status === 503 || failure.status === 409) {
+        void listPlatformTenants().then(setTenants).catch(() => {})
+      }
+    } finally {
+      setSaving(false)
+    }
   }
   async function saveEdit(event: FormEvent) {
     event.preventDefault(); if (!editing) return; setError(''); setMessage(''); setSaving(true)
@@ -87,7 +138,17 @@ export function PlatformTenantsPage() {
     const preview = retrying.databaseProvider === 'MySql' ? `HRMS_${retrying.shardKey}` : 'Shared SQL Server HRMS'
     if (!window.confirm(`Retry provisioning for ${retrying.tenantCode} using ${retrying.databaseProvider} and shard ${retrying.shardKey}?\nDatabase preview: ${preview}`)) return
     setError(''); setMessage(''); setSaving(true)
-    try { const tenant = await retryPlatformTenant(retrying.id, retryForm); replaceTenant(tenant); setRetrying(null); setRetryForm(initialRetry); setMessage('Tenant provisioning retry completed successfully.') } catch (reason) { setError(toApiError(reason).message) } finally { setSaving(false) }
+    try {
+      const result = await retryPlatformTenant(retrying.id, retryForm)
+      replaceTenant(acceptOnboardingResult(result, retryForm.initialAdminEmail))
+      setRetrying(null)
+      setRetryForm(initialRetry)
+      setMessage('Tenant provisioning retry completed successfully.')
+    } catch (reason) {
+      setError(toApiError(reason).message)
+    } finally {
+      setSaving(false)
+    }
   }
   async function resetAdminPassword() {
     if (!resetting) return; setError(''); setMessage(''); setSaving(true)
@@ -121,7 +182,24 @@ export function PlatformTenantsPage() {
       <main className="platform-admin-content">
         <PageHeader title="Development tenant administration" subtitle="Manage platform tenants and their workspaces" />
         {error && <div className="platform-admin-alert" role="alert"><AlertIcon /> <span>{error}</span></div>}{message && <div className="platform-admin-success" role="status"><CheckIcon /> <span>{message}</span></div>}
-        {created && <div className="platform-admin-created card" role="status"><div><strong>Tenant created successfully</strong><p>{created.tenantCode} · {created.databaseProvider} · {created.status}</p></div><a href={localTenantUrl(created.host)}>Open Tenant <ArrowIcon /></a>{created.developmentTemporaryPassword && <p className="platform-admin-temp-password">Development temporary administrator password: <code>{created.developmentTemporaryPassword}</code></p>}</div>}
+        {created && <div className="platform-admin-created card" role="status"><div><strong>Tenant created successfully</strong><p>{created.tenantCode} · {created.databaseProvider} · {created.status}</p></div><a href={localTenantUrl(created.host)}>Open Tenant <ArrowIcon /></a></div>}
+        {initialAdmin && can(PlatformPermissions.create) && (
+          <Modal
+            title="Temporary administrator password"
+            subtitle={initialAdmin.tenantName}
+            className="platform-initial-admin-modal"
+            onClose={() => setInitialAdmin(null)}
+            footer={<button type="button" className="button button-primary" onClick={() => setInitialAdmin(null)}>Done</button>}
+          >
+            <p>Save this password now. It is shown only once.</p>
+            <dl>
+              <dt>Administrator email</dt>
+              <dd>{initialAdmin.email}</dd>
+              <dt>Temporary password</dt>
+              <dd><code>{initialAdmin.password}</code></dd>
+            </dl>
+          </Modal>
+        )}
 
         <section className="platform-summary-grid" aria-label="Tenant summary">
           <SummaryCard icon={<BuildingsIcon />} label="Total Tenants" value={total} hint="All tenants in platform" />

@@ -1,5 +1,6 @@
 using HRMS.Application.Abstractions;
 using HRMS.Application.Common;
+using HRMS.Application.DTOs.Leave;
 using HRMS.Domain.Authorization;
 using HRMS.Domain.Entities;
 using HRMS.Domain.Enums;
@@ -25,6 +26,7 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
     private readonly ILeaveNotificationService? _notificationService;
     private readonly ILeaveAuthorizationService? _authorization;
     private readonly IAttendanceDayProcessor? _attendanceProcessor;
+    private readonly LeaveWorkflowService? _workflow;
 
     public LeaveRequestApprovalService(
         IHrmsDbContext db,
@@ -38,7 +40,8 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
         ICompOffService? compOffService = null,
         ILeaveNotificationService? notificationService = null,
         ILeaveAuthorizationService? authorization = null,
-        IAttendanceDayProcessor? attendanceProcessor = null)
+        IAttendanceDayProcessor? attendanceProcessor = null,
+        LeaveWorkflowService? workflow = null)
     {
         _db = db;
         _identityResolver = identityResolver;
@@ -52,6 +55,7 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
         _notificationService = notificationService;
         _authorization = authorization;
         _attendanceProcessor = attendanceProcessor;
+        _workflow = workflow;
     }
 
     public Task<Result<LeaveRequestApprovalResult>> ApproveAsync(Guid requestId, CancellationToken cancellationToken = default) =>
@@ -60,13 +64,31 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
     public Task<Result<LeaveRequestApprovalResult>> RejectAsync(Guid requestId, CancellationToken cancellationToken = default) =>
         TransitionAsync(requestId, LeaveRequestStatus.Rejected, LeaveRequestEventType.Rejected, cancellationToken);
 
+    public Task<Result<LeaveRequestApprovalResult>> DecideAsync(Guid requestId, LeaveWorkflowDecision decision, bool approve,
+        bool isOverride, CancellationToken ct)
+    {
+        var reason = decision.Reason?.Trim();
+        if (reason?.Length > 500 || (!approve || isOverride) && string.IsNullOrWhiteSpace(reason))
+            return Task.FromResult(Result<LeaveRequestApprovalResult>.Invalid("reason", "Enter a reason of at most 500 characters."));
+        if (!isOverride && decision.StepId is null)
+            return Task.FromResult(Result<LeaveRequestApprovalResult>.Invalid("stepId", "The expected approval step is required."));
+        return TransitionAsync(requestId, approve ? LeaveRequestStatus.Approved : LeaveRequestStatus.Rejected,
+            approve ? LeaveRequestEventType.Approved : LeaveRequestEventType.Rejected, ct, decision with { Reason = reason }, isOverride);
+    }
+
     private async Task<Result<LeaveRequestApprovalResult>> TransitionAsync(
         Guid requestId,
         LeaveRequestStatus targetStatus,
         LeaveRequestEventType eventType,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        LeaveWorkflowDecision? decision = null,
+        bool isOverride = false)
     {
-        var identity = await _identityResolver.ResolveCurrentAsync(cancellationToken);
+        var identity = decision is null
+            ? await _identityResolver.ResolveCurrentAsync(cancellationToken)
+            : (await _workflow!.CurrentActorAsync(cancellationToken)) is { } actor
+                ? Result<RuntimeEmployeeIdentity>.Success(actor)
+                : Result<RuntimeEmployeeIdentity>.Unauthorized("An active tenant account is required.");
         if (!identity.Succeeded || identity.Value is null)
             return Result<LeaveRequestApprovalResult>.Failure(identity.Status, identity.Message, identity.Errors);
 
@@ -80,9 +102,9 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
         try
         {
             var execute = _retryPolicy is null
-                ? AttemptAsync(identity.Value, requestId, requestEmployeeId.Value, targetStatus, eventType, cancellationToken)
+                ? AttemptAsync(identity.Value, requestId, requestEmployeeId.Value, targetStatus, eventType, decision, isOverride, cancellationToken)
                 : _retryPolicy.ExecuteAsync(
-                    attemptCancellationToken => AttemptAsync(identity.Value!, requestId, requestEmployeeId.Value, targetStatus, eventType, attemptCancellationToken),
+                    attemptCancellationToken => AttemptAsync(identity.Value!, requestId, requestEmployeeId.Value, targetStatus, eventType, decision, isOverride, attemptCancellationToken),
                     cancellationToken);
             return await execute;
         }
@@ -99,6 +121,8 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
         Guid requestEmployeeId,
         LeaveRequestStatus targetStatus,
         LeaveRequestEventType eventType,
+        LeaveWorkflowDecision? decision,
+        bool isOverride,
         CancellationToken cancellationToken)
     {
         await using var transaction = await _db.BeginTransactionAsync(cancellationToken);
@@ -106,7 +130,10 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
         {
             await _employeeLock.AcquireAsync(identity.TenantId, requestEmployeeId, cancellationToken);
 
-            var request = await _db.LeaveRequests
+            var requests = _db.LeaveRequests.AsQueryable();
+            if (_workflow?.IsEnabled == true)
+                requests = requests.Include(x => x.ApprovalSteps);
+            var request = await requests
                 .SingleOrDefaultAsync(x => x.TenantId == identity.TenantId && x.Id == requestId, cancellationToken);
             if (request is null)
             {
@@ -114,11 +141,21 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
                 return Result<LeaveRequestApprovalResult>.NotFound("Leave request was not found.");
             }
 
-            var authorization = await AuthorizeAsync(identity, request, cancellationToken);
-            if (authorization is not null)
+            if (decision is null)
             {
-                await transaction.RollbackAsync(cancellationToken);
-                return authorization;
+                if (request.ApprovalSteps.Count > 0)
+                    return Result<LeaveRequestApprovalResult>.Forbidden("Use the active workflow step to decide this request.");
+                var authorization = await AuthorizeAsync(identity, request, cancellationToken);
+                if (authorization is not null)
+                    return authorization;
+            }
+            else if (isOverride && !await _workflow!.IsSuperAdminAsync(identity.TenantId, identity.UserId, cancellationToken))
+            {
+                return Result<LeaveRequestApprovalResult>.Forbidden("The tenant Super Admin role is required.");
+            }
+            else if (!isOverride && !request.ApprovalSteps.Any(x => x.Id == decision.StepId && LeaveWorkflowService.IsRecordedApprover(x, identity.UserId)))
+            {
+                return Result<LeaveRequestApprovalResult>.Forbidden("You are not the recorded approver for this step.");
             }
 
             if (request.Status != LeaveRequestStatus.PendingApproval)
@@ -128,10 +165,32 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
                     $"{LeaveRequestApprovalErrorCodes.InvalidStatusTransition}: Only PendingApproval requests can be approved or rejected.");
             }
 
+            if (decision is not null)
+            {
+                if (isOverride && !await _workflow!.IsPeriodOpenAsync(identity.TenantId, request.EmployeeId,
+                        request.LeaveTypeId, request.LeavePeriodId, cancellationToken))
+                    return Result<LeaveRequestApprovalResult>.Conflict("This leave period is closed.");
+                var prepared = await _workflow!.PrepareDecisionAsync(request, identity, decision.StepId,
+                    targetStatus == LeaveRequestStatus.Approved, isOverride, decision.Reason, cancellationToken);
+                if (!prepared.Succeeded)
+                    return Result<LeaveRequestApprovalResult>.Failure(prepared.Status, prepared.Message, prepared.Errors);
+                if (!prepared.Value)
+                {
+                    var handoffTime = _timeProvider.GetUtcNow().UtcDateTime;
+                    await _db.SaveChangesAsync(cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                    var activeStep = request.ApprovalSteps.SingleOrDefault(x => x.Status == LeaveApprovalStepStatus.Active);
+                    if (_notificationService is not null && activeStep is not null)
+                        await _notificationService.NotifyWorkflowActivationAsync(request.Id, activeStep.Id, cancellationToken);
+                    return Result<LeaveRequestApprovalResult>.Success(new(request.Id, request.Status, LeaveRequestEventType.ApprovalStepActivated, handoffTime));
+                }
+            }
+
             var allocatedAccounting = await ApplyAllocatedAccountingAsync(identity, request, eventType, cancellationToken);
             if (allocatedAccounting is not null && !allocatedAccounting.Succeeded)
             {
                 await transaction.RollbackAsync(cancellationToken);
+                _db.ClearChangeTracker();
                 return allocatedAccounting;
             }
 
@@ -146,7 +205,7 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
                 OccurredAtUtc = occurredAt,
                 ActorType = LeaveBalanceActorType.User,
                 ActorUserId = identity.UserId,
-                ActorEmployeeId = identity.EmployeeId
+                ActorEmployeeId = identity.EmployeeId == Guid.Empty ? null : identity.EmployeeId
             });
 
             await _db.SaveChangesAsync(cancellationToken);
@@ -199,7 +258,7 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
         }
     }
 
-    private async Task<Result<LeaveRequestApprovalResult>?> ApplyAllocatedAccountingAsync(
+    internal async Task<Result<LeaveRequestApprovalResult>?> ApplyAllocatedAccountingAsync(
         RuntimeEmployeeIdentity identity,
         LeaveRequest request,
         LeaveRequestEventType eventType,
@@ -241,7 +300,7 @@ public sealed class LeaveRequestApprovalService : ILeaveRequestApprovalService
     private static LeaveBalanceAccountingCommand AccountingCommand(RuntimeEmployeeIdentity identity, LeaveRequest request) => new(
         identity.TenantId, request.Id, request.EmployeeId, request.LeaveTypeId, request.LeavePeriodId,
         request.LeavePolicyVersionId, request.LeavePolicyRuleId, request.ChargeableQuantity, request.StartDate,
-        LeaveBalanceActorType.User, identity.UserId, identity.EmployeeId, null);
+        LeaveBalanceActorType.User, identity.UserId, identity.EmployeeId == Guid.Empty ? null : identity.EmployeeId, null);
 
     private async Task<Result<LeaveRequestApprovalResult>?> AuthorizeAsync(
         RuntimeEmployeeIdentity identity,

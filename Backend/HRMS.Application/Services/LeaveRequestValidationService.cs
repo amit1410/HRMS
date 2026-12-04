@@ -77,12 +77,19 @@ public sealed class LeaveRequestValidationService : ILeaveRequestValidationServi
         var shape = ValidateShape(input);
         if (shape is not null)
             return Result<LeaveRequestValidationResult>.Invalid(shape.Value.Field, shape.Value.Message);
-
         var identity = await _identityResolver.ResolveCurrentAsync(cancellationToken);
         if (!identity.Succeeded || identity.Value is null)
             return Result<LeaveRequestValidationResult>.Failure(identity.Status, identity.Message, identity.Errors);
+        return await ValidateForEmployeeAsync(input, identity.Value, cancellationToken);
+    }
 
-        var subject = identity.Value;
+    internal async Task<Result<LeaveRequestValidationResult>> ValidateForEmployeeAsync(
+        LeaveRequestValidationInput input, RuntimeEmployeeIdentity subject, CancellationToken cancellationToken)
+    {
+        var shape = ValidateShape(input);
+        if (shape is not null)
+            return Result<LeaveRequestValidationResult>.Invalid(shape.Value.Field, shape.Value.Message);
+
         var employee = await _db.Employees.AsNoTracking()
             .Include(x => x.Employment)
             .SingleOrDefaultAsync(x => x.TenantId == subject.TenantId && x.Id == subject.EmployeeId, cancellationToken);

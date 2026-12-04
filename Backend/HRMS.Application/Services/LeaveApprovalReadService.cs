@@ -14,19 +14,22 @@ public sealed class LeaveApprovalReadService : ILeaveApprovalReadService
     private readonly IEmployeeManagerResolver _managerResolver;
     private readonly ILeaveAuthorizationService? _authorization;
     private readonly TimeProvider _timeProvider;
+    private readonly LeaveWorkflowService? _workflow;
 
     public LeaveApprovalReadService(
         IHrmsDbContext db,
         IEmployeeIdentityResolver identity,
         IEmployeeManagerResolver managerResolver,
         TimeProvider timeProvider,
-        ILeaveAuthorizationService? authorization = null)
+        ILeaveAuthorizationService? authorization = null,
+        LeaveWorkflowService? workflow = null)
     {
         _db = db;
         _identity = identity;
         _managerResolver = managerResolver;
         _authorization = authorization;
         _timeProvider = timeProvider;
+        _workflow = workflow;
     }
 
     public async Task<Result<PagedResult<LeaveApprovalListItemDto>>> GetInboxAsync(
@@ -38,22 +41,28 @@ public sealed class LeaveApprovalReadService : ILeaveApprovalReadService
             return Result<PagedResult<LeaveApprovalListItemDto>>.Invalid("page", "Page must be at least 1 and page size must be between 1 and 100.");
 
         var asOfDate = DateOnly.FromDateTime(_timeProvider.GetUtcNow().DateTime);
+        var pending = _db.LeaveRequests.AsNoTracking().Where(x => x.Status == LeaveRequestStatus.PendingApproval);
+        var workflowsEnabled = _workflow?.IsEnabled == true;
+        var legacyPending = workflowsEnabled ? pending.Where(x => !x.ApprovalSteps.Any()) : pending;
+        var actor = workflowsEnabled ? await _workflow!.CurrentActorAsync(cancellationToken) : null;
+        if (workflowsEnabled && actor is null)
+            return Result<PagedResult<LeaveApprovalListItemDto>>.Unauthorized("An active tenant account is required.");
         IQueryable<Guid> authorizedEmployeeIds;
         if (_authorization is not null)
         {
             var predicate = await _authorization.BuildEmployeePredicateAsync(
-                Permissions.Leave.Approve, includeManager: true, includeRoleScope: true, asOfDate, cancellationToken);
-            if (!predicate.Succeeded || predicate.Value is null)
+                Permissions.Leave.Approve, includeManager: true, includeRoleScope: true, asOfDate, cancellationToken,
+                managerCandidateEmployeeIds: legacyPending.Select(x => x.EmployeeId));
+            if ((!predicate.Succeeded || predicate.Value is null) && (actor is null || predicate.Status != ResultStatus.Forbidden))
                 return Result<PagedResult<LeaveApprovalListItemDto>>.Failure(predicate.Status, predicate.Message, predicate.Errors);
-            authorizedEmployeeIds = _db.Employees.AsNoTracking().Where(predicate.Value).Select(x => x.Id);
+            authorizedEmployeeIds = _db.Employees.AsNoTracking().Where(predicate.Value ?? (_ => false)).Select(x => x.Id);
         }
         else
         {
             var identity = await ResolveApproverAsync(cancellationToken);
             if (!identity.Succeeded || identity.Value is null)
                 return Result<PagedResult<LeaveApprovalListItemDto>>.Failure(identity.Status, identity.Message, identity.Errors);
-            var candidateEmployeeIds = await _db.LeaveRequests.AsNoTracking()
-                .Where(x => x.TenantId == identity.Value.TenantId && x.Status == LeaveRequestStatus.PendingApproval)
+            var candidateEmployeeIds = await legacyPending.Where(x => x.TenantId == identity.Value.TenantId)
                 .Select(x => x.EmployeeId).Distinct().ToListAsync(cancellationToken);
             var managedEmployeeIds = new List<Guid>();
             foreach (var employeeId in candidateEmployeeIds)
@@ -61,10 +70,27 @@ public sealed class LeaveApprovalReadService : ILeaveApprovalReadService
             authorizedEmployeeIds = managedEmployeeIds.AsQueryable();
         }
 
-        var query = _db.LeaveRequests.AsNoTracking()
-            .Where(x =>
-                        x.Status == LeaveRequestStatus.PendingApproval &&
-                        authorizedEmployeeIds.Contains(x.EmployeeId));
+        var query = legacyPending.Where(x => authorizedEmployeeIds.Contains(x.EmployeeId));
+        if (_workflow is not null && actor is not null)
+        {
+            var candidateSteps = await _db.LeaveRequestApprovalSteps.AsNoTracking().Include(x => x.Request)
+                .Where(x => x.TenantId == actor.TenantId && x.Request.Status == LeaveRequestStatus.PendingApproval &&
+                    x.Status == LeaveApprovalStepStatus.Active && (x.ApproverUserId == actor.UserId ||
+                        x.ApproverUserId == null && x.EligibleApprovers.Any(a => a.UserId == actor.UserId)))
+                .ToListAsync(cancellationToken);
+            var ids = new List<Guid>();
+            foreach (var step in candidateSteps)
+                if (await _workflow.CanActAsync(step.Request, step, actor.UserId, cancellationToken))
+                    ids.Add(step.RequestId);
+            if (ids.Count > 0)
+            {
+                var requestIds = ids.ToArray();
+                query = pending.Where(x => EF.Constant(requestIds).Contains(x.Id) &&
+                    x.ApprovalSteps.Any(step => step.Status == LeaveApprovalStepStatus.Active &&
+                        (step.ApproverUserId == actor.UserId || step.ApproverUserId == null && step.EligibleApprovers.Any(a => a.UserId == actor.UserId))) ||
+                    (!x.ApprovalSteps.Any() && authorizedEmployeeIds.Contains(x.EmployeeId)));
+            }
+        }
         var total = await query.CountAsync(cancellationToken);
         var rows = await query
             .OrderByDescending(x => x.SubmittedAtUtc)
@@ -99,15 +125,28 @@ public sealed class LeaveApprovalReadService : ILeaveApprovalReadService
 
     public async Task<Result<LeaveApprovalDetailDto>> GetByIdAsync(Guid requestId, CancellationToken cancellationToken = default)
     {
-        var request = await _db.LeaveRequests.AsNoTracking()
-            .Where(x => x.Id == requestId)
-            .Select(x => new { x.Id, x.EmployeeId })
+        var requests = _db.LeaveRequests.AsNoTracking().Where(x => x.Id == requestId);
+        if (_workflow?.IsEnabled == true)
+            requests = requests.Include(x => x.ApprovalSteps);
+        var request = await requests
             .SingleOrDefaultAsync(cancellationToken);
 
         if (request is null)
             return Result<LeaveApprovalDetailDto>.NotFound("Leave request was not found.");
 
-        if (_authorization is not null)
+        Guid? authorizedStep = null;
+        Guid? authorizedApprover = null;
+        if (request.ApprovalSteps.Count > 0)
+        {
+            var actor = _workflow is null ? null : await _workflow.CurrentActorAsync(cancellationToken);
+            var step = request.ApprovalSteps.SingleOrDefault(x => x.Status == LeaveApprovalStepStatus.Active);
+            if (_workflow is null || actor is null || step is null || request.Status != LeaveRequestStatus.PendingApproval ||
+                !await _workflow.CanActAsync(request, step, actor.UserId, cancellationToken))
+                return Result<LeaveApprovalDetailDto>.NotFound("Leave request was not found.");
+            authorizedStep = step.Id;
+            authorizedApprover = actor.UserId;
+        }
+        else if (_authorization is not null)
         {
             var access = await _authorization.CanAccessEmployeeAsync(
                 request.EmployeeId, Permissions.Leave.Approve, includeSelf: false, includeManager: true,
@@ -126,10 +165,16 @@ public sealed class LeaveApprovalReadService : ILeaveApprovalReadService
                 return Result<LeaveApprovalDetailDto>.NotFound("Leave request was not found.");
         }
 
-        var detailed = await _db.LeaveRequests.AsNoTracking()
+        var details = _db.LeaveRequests.AsNoTracking().Where(x => x.Id == requestId);
+        if (authorizedStep is Guid stepId)
+            details = details.Where(x => x.Status == LeaveRequestStatus.PendingApproval &&
+                x.ApprovalSteps.Any(step => step.Id == stepId && step.Status == LeaveApprovalStepStatus.Active &&
+                    (step.ApproverUserId == authorizedApprover ||
+                        step.ApproverUserId == null && step.EligibleApprovers.Any(a => a.UserId == authorizedApprover))));
+        var detailed = await details
             .Include(x => x.Employee).Include(x => x.LeaveType).Include(x => x.LeavePeriod)
             .Include(x => x.Days).Include(x => x.Events)
-            .SingleOrDefaultAsync(x => x.Id == requestId, cancellationToken);
+            .SingleOrDefaultAsync(cancellationToken);
         if (detailed?.Employee is null)
             return Result<LeaveApprovalDetailDto>.NotFound("Leave request was not found.");
 
@@ -141,7 +186,10 @@ public sealed class LeaveApprovalReadService : ILeaveApprovalReadService
             detailed.Days.OrderBy(x => x.Date).ThenBy(x => x.Id)
                 .Select(x => new LeaveRequestDetailDayDto(x.Date, x.RequestedQuantity, x.ChargeableQuantity, x.DayClassification, x.CalculationReason, x.IsEmployeeRequested)).ToList(),
             detailed.Events.OrderBy(x => x.OccurredAtUtc).ThenBy(x => x.Id)
-                .Select(x => new LeaveRequestEventDto(x.EventType, x.OccurredAtUtc)).ToList()));
+                .Select(x => new LeaveRequestEventDto(x.EventType, x.OccurredAtUtc)).ToList())
+        {
+            ApprovalSteps = request.ApprovalSteps.OrderBy(x => x.Position).Select(LeaveWorkflowService.Describe).ToArray()
+        });
     }
 
     private static string FullName(Employee employee) =>

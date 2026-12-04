@@ -12,7 +12,8 @@ public interface ILeaveAuthorizationService
         bool includeManager,
         bool includeRoleScope,
         DateOnly effectiveDate,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        IQueryable<Guid>? managerCandidateEmployeeIds = null);
 
     Task<Result<bool>> CanAccessEmployeeAsync(
         Guid employeeId,

@@ -24,6 +24,41 @@ describe('Employee Code Configuration editing', () => {
   let restore: (() => void) | undefined
   afterEach(() => restore?.())
 
+  it('shows the first-time setup when the configuration is absent and the versions load is empty', async () => {
+    const { stub, user } = setup([Permissions.employeeCodeConfiguration.view, Permissions.employeeCodeConfiguration.manage])
+    restore = stub.restore
+    stub.on('get', '/api/employee-code-configuration', () => ({
+      status: 404, data: { success: false, message: 'Employee Code configuration has not been created.' },
+    }))
+    stub.on('get', '/api/employee-code-configuration/versions', () => ({ data: ok([]) }))
+    renderAsUser(<EmployeeCodeConfigurationPage />, { user })
+
+    expect(await screen.findByText('No configuration versions exist yet.')).toBeInTheDocument()
+    expect(screen.queryByText('Unable to load Employee Code configuration.')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create Configuration' })).toBeEnabled()
+  })
+
+  it.each([
+    { route: '', status: 500, notice: 'Unable to load Employee Code configuration.' },
+    { route: '', status: 404, notice: 'Unable to load Employee Code configuration.' },
+    { route: '/versions', status: 500, notice: 'Unable to load Employee Code configuration records.' },
+  ])('shows an error instead of the empty state when $route returns $status', async ({ route, status, notice }) => {
+    const { stub, user } = setup([Permissions.employeeCodeConfiguration.view, Permissions.employeeCodeConfiguration.manage])
+    restore = stub.restore
+    stub.on('get', '/api/employee-code-configuration', () => ({
+      status: 404, data: { success: false, message: 'Employee Code configuration has not been created.' },
+    }))
+    stub.on('get', '/api/employee-code-configuration/versions', () => ({ data: ok([]) }))
+    stub.on('get', '/api/employee-code-configuration' + route, () => ({
+      status, data: { success: false, message: 'Unexpected request failure.' },
+    }))
+    renderAsUser(<EmployeeCodeConfigurationPage />, { user })
+
+    expect(await screen.findByText(notice)).toBeInTheDocument()
+    expect(screen.queryByText('No configuration versions exist yet.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Create Configuration' })).not.toBeInTheDocument()
+  })
+
   it('edits the selected version even when its effective start date changes', async () => {
     const { stub, user } = setup([Permissions.employeeCodeConfiguration.view, Permissions.employeeCodeConfiguration.manage])
     restore = stub.restore

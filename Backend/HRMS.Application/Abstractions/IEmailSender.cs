@@ -7,11 +7,19 @@ public sealed record WelcomeEmailMessage(
     string InviteUrl,
     DateTime ExpiresAtUtc);
 
-public interface IEmailSender
+public interface ITenantPasswordRecoveryEmailSender
+{
+    Task<string?> SendPasswordResetOtpAsync(OtpDeliveryMessage message, CancellationToken cancellationToken = default);
+}
+
+public interface IWelcomeInvitationEmailSender
+{
+    Task SendWelcomeInviteAsync(WelcomeEmailMessage message, CancellationToken cancellationToken = default);
+}
+
+public interface IEmailSender : ITenantPasswordRecoveryEmailSender, IWelcomeInvitationEmailSender
 {
     Task SendLeaveNotificationAsync(LeaveNotificationEmailMessage message, CancellationToken cancellationToken = default);
-    Task SendWelcomeInviteAsync(WelcomeEmailMessage message, CancellationToken cancellationToken = default);
-    Task<string?> SendPasswordResetOtpAsync(OtpDeliveryMessage message, CancellationToken cancellationToken = default);
     Task SendPlatformUsernameReminderAsync(PlatformUsernameReminderMessage message, CancellationToken cancellationToken = default);
     Task SendPlatformPasswordResetAsync(PlatformPasswordResetEmailMessage message, CancellationToken cancellationToken = default);
     Task SendPlatformPasswordChangedAsync(PlatformPasswordChangedEmailMessage message, CancellationToken cancellationToken = default);

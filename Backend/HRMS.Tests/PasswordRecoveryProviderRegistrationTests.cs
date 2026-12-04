@@ -70,6 +70,26 @@ public sealed class PasswordRecoveryProviderRegistrationTests
     }
 
     [Fact]
+    public void Tenant_recovery_uses_smtp_without_changing_general_email_delivery()
+    {
+        using var provider = BuildProvider(new Dictionary<string, string?>
+        {
+            ["Email:Provider"] = "Fake",
+            ["PasswordRecoveryProviders:TenantEmailProvider"] = "Smtp",
+            ["Email:Smtp:Host"] = "smtp.example.test",
+            ["Email:Smtp:Port"] = "587",
+            ["Email:Smtp:Username"] = "recovery@example.test",
+            ["Email:Smtp:Password"] = "test-password",
+            ["Email:Smtp:EnableSsl"] = "true",
+            ["Email:FromEmail"] = "recovery@example.test",
+            ["Email:FromName"] = "HRMS"
+        }, isDevelopment: true);
+
+        Assert.IsType<DevelopmentEmailSender>(provider.GetRequiredService<IEmailSender>());
+        Assert.IsType<SmtpEmailSender>(provider.GetRequiredService<ITenantPasswordRecoveryEmailSender>());
+    }
+
+    [Fact]
     public void Development_explicit_fake_email_provider_does_not_require_smtp_settings()
     {
         using var provider = BuildProvider(new Dictionary<string, string?>

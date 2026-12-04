@@ -33,5 +33,7 @@ public static class StartupEmailDiagnostics
             environment.ContentRootPath,
             provider,
             sender.GetType().FullName);
+        logger.LogInformation("Tenant password recovery email provider configured. Provider {TenantEmailProvider}.",
+            providerOptions.EffectiveTenantEmailProvider);
     }
 }

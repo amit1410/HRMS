@@ -12,6 +12,111 @@ namespace HRMS.Tests;
 public sealed class LeavePolicyFoundationTests
 {
     [Fact]
+    public async Task Applicability_loads_a_legacy_selection_and_persists_multiple_values_as_one_group()
+    {
+        using var store = new SqliteInMemoryDatabase();
+        var tenant = Guid.NewGuid();
+        var departmentA = Guid.NewGuid();
+        var departmentB = Guid.NewGuid();
+        await using var db = store.CreateContext(new TestTenantContext(tenant));
+        await AddBaseAsync(db, tenant, Guid.NewGuid(), Guid.NewGuid(), departmentA, departmentB);
+        var policy = NewPolicy(tenant, true);
+        var draft = Version(tenant, policy, 1, new(2027, 1, 1), null, LeavePolicyVersionStatus.Draft, 0);
+        db.LeavePolicies.Add(policy);
+        db.LeavePolicyVersions.Add(draft);
+        db.LeavePolicyApplicabilitySets.Add(new() { TenantId = tenant, LeavePolicyVersionId = draft.Id, DepartmentId = departmentA });
+        await db.SaveChangesAsync();
+
+        var service = new LeaveConfigurationService(db, new TestTenantContext(tenant));
+        var legacy = Assert.Single((await service.GetApplicabilityAsync(policy.Id, draft.Id)).Value!);
+        Assert.Equal(departmentA, legacy.DepartmentId);
+        Assert.Equal(new[] { departmentA }, legacy.SelectedValues!["departmentId"]);
+        var token = (await service.GetVersionAsync(policy.Id, draft.Id)).Value!.ConcurrencyToken;
+        var result = await service.SetApplicabilityAsync(policy.Id, draft.Id, new()
+        {
+            ConcurrencyToken = token,
+            Groups = [new() { SelectedValues = new() { ["departmentId"] = [departmentB, departmentA] } }, new() { SelectedValues = new() }]
+        });
+        Assert.Equal(ResultStatus.Success, result.Status);
+
+        await using var reopened = store.CreateContext(new TestTenantContext(tenant));
+        var reopenedService = new LeaveConfigurationService(reopened, new TestTenantContext(tenant));
+        var groups = (await reopenedService.GetApplicabilityAsync(policy.Id, draft.Id)).Value!;
+        Assert.Equal(2, groups.Count);
+        Assert.Equal(new[] { departmentA, departmentB }.Order(), Assert.Single(groups.Where(group => group.SelectedValues!.Count > 0)).SelectedValues!["departmentId"]);
+        Assert.Single(groups.Where(group => group.SelectedValues!.Count == 0));
+        Assert.Equal(2, (await reopenedService.GetVersionAsync(policy.Id, draft.Id)).Value!.ApplicabilityGroupCount);
+    }
+
+    [Fact]
+    public async Task Applicability_rejects_a_child_outside_the_parent_union_and_accepts_it_when_the_parent_is_all()
+    {
+        using var store = new SqliteInMemoryDatabase();
+        var tenant = Guid.NewGuid();
+        var departmentA = Guid.NewGuid();
+        var departmentB = Guid.NewGuid();
+        await using var db = store.CreateContext(new TestTenantContext(tenant));
+        await AddBaseAsync(db, tenant, Guid.NewGuid(), Guid.NewGuid(), departmentA, departmentB);
+        var childA = new SubDepartment { TenantId = tenant, DepartmentId = departmentA, Code = "A", Name = "A", IsActive = true };
+        var childB = new SubDepartment { TenantId = tenant, DepartmentId = departmentB, Code = "B", Name = "B", IsActive = true };
+        db.SubDepartments.AddRange(childA, childB);
+        var policy = NewPolicy(tenant, true);
+        var draft = Version(tenant, policy, 1, new(2027, 1, 1), null, LeavePolicyVersionStatus.Draft, 0);
+        db.LeavePolicies.Add(policy);
+        db.LeavePolicyVersions.Add(draft);
+        await db.SaveChangesAsync();
+
+        var service = new LeaveConfigurationService(db, new TestTenantContext(tenant));
+        async Task<Result<IReadOnlyList<LeaveApplicabilityGroupDto>>> Save(Guid[] departments, Guid[] children) =>
+            await service.SetApplicabilityAsync(policy.Id, draft.Id, new()
+            {
+                ConcurrencyToken = (await service.GetVersionAsync(policy.Id, draft.Id)).Value!.ConcurrencyToken,
+                Groups = [new() { SelectedValues = new() { ["departmentId"] = departments, ["subDepartmentId"] = children } }]
+            });
+
+        Assert.Equal(ResultStatus.Success, (await Save([departmentA, departmentB], [childA.Id, childB.Id])).Status);
+        Assert.Equal(ResultStatus.ValidationFailed, (await Save([departmentA], [childA.Id, childB.Id])).Status);
+        Assert.Equal(ResultStatus.Success, (await Save([], [childB.Id])).Status);
+        Assert.Equal(ResultStatus.ValidationFailed, (await Save([], [Guid.NewGuid()])).Status);
+    }
+
+    [Theory]
+    [InlineData("unrestricted", LeavePolicyResolutionStatus.Resolved, 0)]
+    [InlineData("one", LeavePolicyResolutionStatus.Resolved, 1)]
+    [InlineData("multiple", LeavePolicyResolutionStatus.Resolved, 1)]
+    [InlineData("combined", LeavePolicyResolutionStatus.Resolved, 2)]
+    [InlineData("blocked", LeavePolicyResolutionStatus.NoPolicy, null)]
+    [InlineData("another group", LeavePolicyResolutionStatus.Resolved, 1)]
+    public async Task Resolver_matches_any_selection_all_restricted_fields_and_any_group(string scenario, LeavePolicyResolutionStatus status, int? specificity)
+    {
+        using var store = new SqliteInMemoryDatabase();
+        var tenant = Guid.NewGuid(); var employee = Guid.NewGuid(); var leaveType = Guid.NewGuid();
+        var department = Guid.NewGuid(); var otherDepartment = Guid.NewGuid();
+        await using var db = store.CreateContext(new TestTenantContext(tenant));
+        await AddBaseAsync(db, tenant, employee, leaveType, department, otherDepartment);
+        var policy = NewPolicy(tenant, true);
+        var version = Version(tenant, policy, 1, new(2027, 1, 1), null, LeavePolicyVersionStatus.Published, 0);
+        db.LeavePolicies.Add(policy);
+        db.LeavePolicyVersions.Add(version);
+        db.LeavePolicyRules.Add(new() { TenantId = tenant, LeavePolicyVersionId = version.Id, LeaveTypeId = leaveType, IsActive = true });
+        var groupId = Guid.NewGuid();
+        Gender? gender = scenario == "combined" ? Gender.Unspecified : scenario is "blocked" or "another group" ? Gender.Female : null;
+        db.LeavePolicyApplicabilitySets.Add(new() { TenantId = tenant, LeavePolicyVersionId = version.Id,
+            SelectionGroupId = scenario == "one" ? null : groupId,
+            DepartmentId = scenario == "one" ? department : otherDepartment,
+            Gender = gender });
+        if (scenario != "one") db.LeavePolicyApplicabilitySets.Add(new() { TenantId = tenant, LeavePolicyVersionId = version.Id,
+            SelectionGroupId = groupId, DepartmentId = department, Gender = gender });
+        if (scenario == "unrestricted") db.LeavePolicyApplicabilitySets.Add(new() { TenantId = tenant, LeavePolicyVersionId = version.Id });
+        if (scenario == "another group") db.LeavePolicyApplicabilitySets.Add(new() { TenantId = tenant, LeavePolicyVersionId = version.Id, DepartmentId = department });
+        await db.SaveChangesAsync();
+
+        var outcome = await new LeavePolicyResolver(db).ResolveAsync(tenant, employee, leaveType, new(2027, 1, 15));
+        Assert.Equal(status, outcome.Status);
+        Assert.Equal(specificity, outcome.Specificity);
+    }
+
+    [Fact]
     public async Task Configuration_sequence_reloads_version_token_between_mutations()
     {
         using var db = new SqliteInMemoryDatabase();

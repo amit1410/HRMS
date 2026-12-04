@@ -6,6 +6,10 @@ import type { ApiResponse, MasterLookup, MasterLookupQuery } from './types.ts'
  * Each master is displayed as "{Code} - {Name}" in the UI.
  */
 
+export function formatMasterLookup(option: MasterLookup) {
+  return `${option.code} - ${option.name}`
+}
+
 type MasterEndpoint =
   | 'holding-companies'
   | 'lines-of-business'

@@ -29,7 +29,7 @@ public class MasterLookupService : IMasterLookupService
         if (query.ActiveOnly) q = q.Where(x => x.IsActive);
         if (query.Search is { Length: > 0 } search) q = q.Where(x => x.Code.Contains(search) || x.Name.Contains(search));
         if (query.ParentId is Guid holdingCompanyId) q = q.Where(x => x.HoldingCompanyId == holdingCompanyId);
-        return await q.OrderBy(x => x.Code).Select(x => new MasterLookupDto(x.Id, x.Code, x.Name, x.IsActive)).ToListAsync(ct);
+        return await q.OrderBy(x => x.Code).Select(x => new MasterLookupDto(x.Id, x.Code, x.Name, x.IsActive, x.HoldingCompanyId)).ToListAsync(ct);
     }
 
     public Task<IReadOnlyList<MasterLookupDto>> GetOrganisationsAsync(MasterLookupQuery query, CancellationToken ct = default)
@@ -51,7 +51,7 @@ public class MasterLookupService : IMasterLookupService
             q = q.Where(s => s.DepartmentId == deptId);
 
         return await q.OrderBy(s => s.Code)
-            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive))
+            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive, s.DepartmentId))
             .ToListAsync(ct);
     }
 
@@ -65,7 +65,7 @@ public class MasterLookupService : IMasterLookupService
             q = q.Where(s => s.SubDepartmentId == subDeptId);
 
         return await q.OrderBy(s => s.Code)
-            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive))
+            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive, s.SubDepartmentId))
             .ToListAsync(ct);
     }
 
@@ -79,7 +79,7 @@ public class MasterLookupService : IMasterLookupService
             q = q.Where(s => s.SectionId == sectionId);
 
         return await q.OrderBy(s => s.Code)
-            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive))
+            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive, s.SectionId))
             .ToListAsync(ct);
     }
 
@@ -96,7 +96,7 @@ public class MasterLookupService : IMasterLookupService
             q = q.Where(s => s.FunctionId == funcId);
 
         return await q.OrderBy(s => s.Code)
-            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive))
+            .Select(s => new MasterLookupDto(s.Id, s.Code, s.Name, s.IsActive, s.FunctionId))
             .ToListAsync(ct);
     }
 

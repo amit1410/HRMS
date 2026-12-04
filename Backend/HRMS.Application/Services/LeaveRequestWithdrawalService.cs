@@ -16,6 +16,7 @@ public sealed class LeaveRequestWithdrawalService : ILeaveRequestWithdrawalServi
     private readonly IDatabaseTransientErrorClassifier? _deadlockClassifier;
     private readonly ILeaveBalanceAccountingService? _balanceAccountingService;
     private readonly ILeaveNotificationService? _notificationService;
+    private readonly LeaveWorkflowService? _workflow;
 
     public LeaveRequestWithdrawalService(
         IHrmsDbContext db,
@@ -25,7 +26,8 @@ public sealed class LeaveRequestWithdrawalService : ILeaveRequestWithdrawalServi
         ILeaveRequestSubmissionRetryPolicy? retryPolicy = null,
         IDatabaseTransientErrorClassifier? deadlockClassifier = null,
         ILeaveBalanceAccountingService? balanceAccountingService = null,
-        ILeaveNotificationService? notificationService = null)
+        ILeaveNotificationService? notificationService = null,
+        LeaveWorkflowService? workflow = null)
     {
         _db = db;
         _identityResolver = identityResolver;
@@ -35,6 +37,7 @@ public sealed class LeaveRequestWithdrawalService : ILeaveRequestWithdrawalServi
         _deadlockClassifier = deadlockClassifier;
         _balanceAccountingService = balanceAccountingService;
         _notificationService = notificationService;
+        _workflow = workflow;
     }
 
     public async Task<Result<LeaveRequestWithdrawalResult>> WithdrawAsync(
@@ -79,7 +82,10 @@ public sealed class LeaveRequestWithdrawalService : ILeaveRequestWithdrawalServi
         {
             await _employeeLock.AcquireAsync(identity.TenantId, requestEmployeeId, cancellationToken);
 
-            var request = await _db.LeaveRequests
+            var requests = _db.LeaveRequests.AsQueryable();
+            if (_workflow?.IsEnabled == true)
+                requests = requests.Include(x => x.ApprovalSteps);
+            var request = await requests
                 .SingleOrDefaultAsync(x => x.TenantId == identity.TenantId && x.Id == requestId, cancellationToken);
             if (request is null || request.EmployeeId != identity.EmployeeId)
             {
@@ -124,6 +130,7 @@ public sealed class LeaveRequestWithdrawalService : ILeaveRequestWithdrawalServi
 
             var occurredAt = _timeProvider.GetUtcNow().UtcDateTime;
             request.Status = LeaveRequestStatus.Withdrawn;
+            LeaveWorkflowService.EndSteps(request.ApprovalSteps);
             _db.LeaveRequestEvents.Add(new LeaveRequestEvent
             {
                 Id = Guid.NewGuid(),

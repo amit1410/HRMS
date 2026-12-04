@@ -33,6 +33,7 @@ public sealed class LeaveRequest : BaseEntity, ITenantEntity
     public EmployeeEmploymentHistory? EmployeeEmploymentHistory { get; set; }
     public ICollection<LeaveRequestDay> Days { get; set; } = new List<LeaveRequestDay>();
     public ICollection<LeaveRequestEvent> Events { get; set; } = new List<LeaveRequestEvent>();
+    public ICollection<LeaveRequestApprovalStep> ApprovalSteps { get; set; } = new List<LeaveRequestApprovalStep>();
 }
 /// <summary>Persisted date-level calculation snapshot owned by a LeaveRequest.</summary>
 public sealed class LeaveRequestDay : BaseEntity, ITenantEntity

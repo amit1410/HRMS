@@ -6,22 +6,18 @@ namespace HRMS.API.Middleware;
 /// <summary>
 /// Centralized exception handling. Any unhandled exception is logged with full technical detail and
 /// translated into the standard <see cref="ApiResponse"/> envelope with a safe, generic message.
-/// Internal exception details are only surfaced to the client in the Development environment.
 /// </summary>
 public class ExceptionHandlingMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly ILogger<ExceptionHandlingMiddleware> _logger;
-    private readonly IHostEnvironment _environment;
 
     public ExceptionHandlingMiddleware(
         RequestDelegate next,
-        ILogger<ExceptionHandlingMiddleware> logger,
-        IHostEnvironment environment)
+        ILogger<ExceptionHandlingMiddleware> logger)
     {
         _next = next;
         _logger = logger;
-        _environment = environment;
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -43,11 +39,8 @@ public class ExceptionHandlingMiddleware
 
             context.Response.Clear();
 
-            var message = _environment.IsDevelopment()
-                ? ex.Message
-                : "An unexpected error occurred. Please try again later.";
-
-            await FailureResponse.WriteAsync(context, StatusCodes.Status500InternalServerError, message);
+            await FailureResponse.WriteAsync(context, StatusCodes.Status500InternalServerError,
+                "An unexpected error occurred. Please try again later.");
         }
     }
 }

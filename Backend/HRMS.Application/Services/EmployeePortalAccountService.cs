@@ -23,7 +23,7 @@ public sealed class EmployeePortalAccountService : IEmployeePortalAccountService
     private readonly ITenantContext _tenant;
     private readonly IShardContext _shard;
     private readonly IPasswordHasher _passwordHasher;
-    private readonly IEmailSender _emailSender;
+    private readonly IWelcomeInvitationEmailSender _emailSender;
     private readonly TimeProvider _clock;
     private readonly IConfiguration _configuration;
     private readonly IHostEnvironment _environment;
@@ -42,13 +42,14 @@ public sealed class EmployeePortalAccountService : IEmployeePortalAccountService
         IHostEnvironment environment,
         ILogger<EmployeePortalAccountService> logger,
         IEmployeeRoleProvisioningService? employeeRoleProvisioning = null,
-        IManagerRoleProvisioningService? managerRoleProvisioning = null)
+        IManagerRoleProvisioningService? managerRoleProvisioning = null,
+        IWelcomeInvitationEmailSender? welcomeEmailSender = null)
     {
         _db = db;
         _tenant = tenant;
         _shard = shard;
         _passwordHasher = passwordHasher;
-        _emailSender = emailSender;
+        _emailSender = welcomeEmailSender ?? emailSender;
         _clock = clock;
         _configuration = configuration;
         _environment = environment;
@@ -123,7 +124,7 @@ public sealed class EmployeePortalAccountService : IEmployeePortalAccountService
 
         await using var transaction = await _db.BeginTransactionAsync(cancellationToken);
         var user = await _db.Users.IgnoreQueryFilters().SingleOrDefaultAsync(x => x.Id == invitation.UserId && x.TenantId == shard.TenantId, cancellationToken);
-        if (user is null)
+        if (user is null || !await EmployeeMailbox.CanDeliverAsync(_db, shard.TenantId, user.Id, user.Email, cancellationToken))
             return Result<bool>.Failure(ResultStatus.Unauthorized, InvalidInviteMessage);
         user.PasswordHash = _passwordHasher.Hash(request.Password);
         user.IsActive = true;
@@ -143,10 +144,6 @@ public sealed class EmployeePortalAccountService : IEmployeePortalAccountService
         var employee = await _db.Employees.SingleOrDefaultAsync(x => x.Id == employeeId, cancellationToken);
         if (employee is null)
             return Result<CreatePortalAccountResponse>.NotFound("Employee not found.");
-        var email = string.IsNullOrWhiteSpace(requestedEmail) ? employee.Email : requestedEmail;
-        if (string.IsNullOrWhiteSpace(email) || !System.Net.Mail.MailAddress.TryCreate(email.Trim(), out var address))
-            return Result<CreatePortalAccountResponse>.Invalid("email", "A valid employee email is required.");
-        email = address.Address.ToLowerInvariant();
         var tenantName = await _db.Tenants.AsNoTracking().Where(x => x.Id == tenantId).Select(x => x.TenantName).SingleOrDefaultAsync(cancellationToken) ?? "HRMS";
 
         var link = await _db.AccountEmployeeCurrentLinks.SingleOrDefaultAsync(x => x.EmployeeId == employeeId, cancellationToken);
@@ -159,6 +156,15 @@ public sealed class EmployeePortalAccountService : IEmployeePortalAccountService
         }
         if (resend && (user is null || user.IsActive))
             return Result<CreatePortalAccountResponse>.Conflict("Only a pending portal invitation can be resent.");
+
+        if (string.IsNullOrWhiteSpace(employee.EmployeeCode) && !await _db.RequiresUniqueOfficialEmailAsync(tenantId, cancellationToken))
+            return Result<CreatePortalAccountResponse>.Conflict("An employee code is required before inviting this employee.");
+        var email = user?.Email ?? (string.IsNullOrWhiteSpace(requestedEmail) ? employee.Email : requestedEmail);
+        if (string.IsNullOrWhiteSpace(email) || !System.Net.Mail.MailAddress.TryCreate(email.Trim(), out var address))
+            return Result<CreatePortalAccountResponse>.Invalid("email", "A valid employee email is required.");
+        email = address.Address.ToLowerInvariant();
+        if (email.EndsWith("@placeholder.local") || await EmployeeMailbox.UsedByAnotherEmployeeAsync(_db, tenantId, employeeId, email, cancellationToken))
+            return Result<CreatePortalAccountResponse>.Conflict("Provide an account-specific login email before sending a welcome invitation.");
 
         if (user is null)
         {
@@ -216,7 +222,7 @@ public sealed class EmployeePortalAccountService : IEmployeePortalAccountService
         catch (EmailDeliveryException exception) when (!cancellationToken.IsCancellationRequested)
         {
             await transaction.RollbackAsync(cancellationToken);
-            _logger.LogError(exception,
+            _logger.LogError(
                 "Portal invitation email delivery failed. Kind {FailureKind}, Host {Host}, Port {Port}, EmployeeId {EmployeeId}, TenantId {TenantId}.",
                 exception.Kind, exception.Host, exception.Port, employeeId, tenantId);
             return Result<CreatePortalAccountResponse>.Unavailable(

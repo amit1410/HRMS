@@ -21,7 +21,7 @@ public sealed class EmployeeBulkUploadValidationController(IEmployeeBulkUploadVa
     [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status403Forbidden)]
-    public async Task<IActionResult> Validate([FromForm] IFormFile? file, CancellationToken cancellationToken,
+    public async Task<IActionResult> Validate(IFormFile? file, CancellationToken cancellationToken,
         [FromForm] EmployeeImportMode mode = EmployeeImportMode.CreateOnly)
     {
         Response.Headers.CacheControl = "no-store";

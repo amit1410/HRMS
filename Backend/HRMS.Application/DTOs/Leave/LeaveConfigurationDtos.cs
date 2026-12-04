@@ -105,6 +105,7 @@ public sealed class LeaveTypeSelectionRequest
 public sealed class LeaveApplicabilityGroupRequest
 {
     public HRMS.Domain.Enums.Gender? Gender { get; set; }
+    public Dictionary<string, Guid[]>? SelectedValues { get; set; }
     public Guid? HoldingCompanyId { get; set; }
     public Guid? LobId { get; set; }
     public Guid? OrganisationId { get; set; }
@@ -132,7 +133,8 @@ public sealed record LeaveApplicabilityGroupDto(
     Guid Id, HRMS.Domain.Enums.Gender? Gender, Guid? HoldingCompanyId, Guid? LobId,
     Guid? OrganisationId, Guid? DepartmentId, Guid? SubDepartmentId, Guid? SectionId,
     Guid? SubSectionId, Guid? FunctionId, Guid? SubFunctionId, Guid? GradeId, Guid? DesignationId,
-    Guid? EmployeeTypeId, Guid? CountryLocationId, Guid? WorkLocationId, Guid? CostCenterId);
+    Guid? EmployeeTypeId, Guid? CountryLocationId, Guid? WorkLocationId, Guid? CostCenterId,
+    IReadOnlyDictionary<string, Guid[]>? SelectedValues = null);
 
 public sealed record LeavePolicyValidationDto(bool IsValid, IReadOnlyList<ValidationError> Errors, IReadOnlyList<string> Warnings);
 
@@ -144,7 +146,8 @@ public sealed class LeavePolicyPublishRequest
 public sealed record LeavePolicyEditorDto(
     LeavePolicyDto Policy, LeavePolicyVersionDto? CurrentVersion,
     IReadOnlyList<LeaveTypeSelectionDto> LeaveTypes,
-    IReadOnlyList<LeaveApplicabilityGroupDto> ApplicabilityGroups);
+    IReadOnlyList<LeaveApplicabilityGroupDto> ApplicabilityGroups,
+    bool SupportsMultiSelectApplicability = true);
 
 public sealed class LeavePolicyTestRequest
 {

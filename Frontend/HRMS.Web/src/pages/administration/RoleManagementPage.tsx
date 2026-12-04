@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { toApiError, type ApiError } from '../../api/errors.ts'
 import { getCostCenters, getDepartments, getDesignations, getEmployeeTypes, getGrades, getHoldingCompanies, getLinesOfBusiness, getOrganisations, getWorkLocations } from '../../api/roleManagementMasters.ts'
 import {
-  assignRole,
+  assignRole, createTenantRole,
   getUserRoleHistory,
   listAssignments,
   listRoleCandidates,
@@ -78,6 +78,7 @@ function RoleHistoryEventBadge({ eventType }: { eventType: string }) { const ton
 export function RoleManagementPage() {
   const { can } = useAuth()
   const canManage = can(Permissions.roleManagement.assignmentManage)
+  const canCreateRole = can(Permissions.roleManagement.manage)
   const canHistory = can(Permissions.roleManagement.assignmentViewHistory)
   const [tab, setTab] = useState<Tab>('assignments')
   const [roles, setRoles] = useState<RoleSummary[]>([])
@@ -128,7 +129,13 @@ export function RoleManagementPage() {
       {(['assignments', 'roles', 'history'] as const).map((value) => <button key={value} className={tab === value ? 'role-tab is-active' : 'role-tab'} role="tab" aria-selected={tab === value} type="button" onClick={() => selectTab(value)}><span className="role-tab-icon" aria-hidden="true">{value === 'assignments' ? '◉' : value === 'roles' ? '◆' : '◷'}</span>{titleCase(value)}</button>)}
     </div>
     {tab === 'assignments' && <AssignmentsView assignments={assignments} all={assignments} roles={roles} loading={loading} error={error} canManage={canManage} search={search} setSearch={(value) => { setPage(1); setSearch(value) }} roleFilter={roleFilter} setRoleFilter={(value) => { setPage(1); setRoleFilter(value) }} statusFilter={statusFilter} setStatusFilter={(value) => { setPage(1); setStatusFilter(value) }} sourceFilter={sourceFilter} setSourceFilter={(value) => { setPage(1); setSourceFilter(value) }} page={page} pageSize={pageSize} totalCount={totalCount} setPage={setPage} onRetry={() => void loadAssignments()} onSelect={setSelected} onAssign={() => setAssigning(true)} revoked={revoked} />}
-    {tab === 'roles' && <RolesView roles={roles} loading={loading} search={roleSearch} setSearch={setRoleSearch} />}
+    {tab === 'roles' && <>
+      {canCreateRole && roles.some(role => role.isCustom !== undefined) && <CreateTenantRoleForm onCreated={role => {
+        setRoles(previous => [...previous, role].sort((a, b) => a.name.localeCompare(b.name)))
+        setNotice('Role created successfully.')
+      }} />}
+      <RolesView roles={roles} loading={loading} search={roleSearch} setSearch={setRoleSearch} />
+    </>}
     {tab === 'history' && <HistoryView history={history} loading={historyLoading} canHistory={canHistory} />}
     {assigning && <AssignDialog roles={roles.filter((role) => !SYSTEM_ROLES.has(role.name))} onClose={() => setAssigning(false)} onSaved={() => { setAssigning(false); setNotice('Role assigned successfully.'); void loadAssignments() }} />}
     {selected && <AssignmentDetails assignment={selected} all={assignments} canManage={canManage} canHistory={canHistory} onClose={() => setSelected(null)} onRevoked={(id) => { setRevoked((current) => new Set(current).add(id)); setSelected(null); setNotice('Role revoked successfully.'); void loadAssignments() }} />}
@@ -151,6 +158,45 @@ function AssignmentsView(props: {
   </div>
 }
 
+function CreateTenantRoleForm({ onCreated }: { onCreated: (role: RoleSummary) => void }) {
+  const [open, setOpen] = useState(false)
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [grantLeaveApproval, setGrantLeaveApproval] = useState(false)
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (working) return
+    setError('')
+    setWorking(true)
+    try {
+      const role = await createTenantRole({ name, description, grantLeaveApproval })
+      onCreated(role)
+      setOpen(false)
+      setName('')
+      setDescription('')
+      setGrantLeaveApproval(false)
+    } catch (caught) {
+      setError(toApiError(caught).message)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  return open ? <form className="form-card" onSubmit={event => void submit(event)}>
+    {error && <p role="alert">{error}</p>}
+    <label className="field">Role name<input className="input" value={name} onChange={event => setName(event.target.value)} maxLength={50} required /></label>
+    <label className="field">Description<input className="input" value={description} onChange={event => setDescription(event.target.value)} maxLength={250} /></label>
+    <label><input type="checkbox" checked={grantLeaveApproval} onChange={event => setGrantLeaveApproval(event.target.checked)} /> Grant Leave Approval permission</label>
+    <div className="page-actions">
+      <button className="button button-primary" disabled={working}>Save role</button>
+      <button type="button" className="button button-secondary" onClick={() => setOpen(false)} disabled={working}>Cancel</button>
+    </div>
+  </form> : <button type="button" className="button button-primary" onClick={() => setOpen(true)}>Create role</button>
+}
+
 function RolesView({ roles, loading, search, setSearch }: { roles: RoleSummary[]; loading: boolean; search: string; setSearch: (value: string) => void }) {
   const normalizedSearch = search.trim().toLowerCase()
   const filteredRoles = roles.filter((role) => !normalizedSearch || role.name.toLowerCase().includes(normalizedSearch) || (role.description ?? '').toLowerCase().includes(normalizedSearch))
@@ -171,7 +217,7 @@ function HistoryView({ history, loading, canHistory }: { history: RoleAssignment
 function AssignDialog({ roles, onClose, onSaved }: { roles: RoleSummary[]; onClose: () => void; onSaved: (assignment: RoleAssignment) => void }) {
   const [users, setUsers] = useState<RoleManagementCandidate[]>([]); const [userId, setUserId] = useState(''); const [roleId, setRoleId] = useState(''); const [from, setFrom] = useState(today()); const [to, setTo] = useState(''); const [reason, setReason] = useState(''); const [scopeType, setScopeType] = useState<RoleScopeType | ''>(''); const [scopeValue, setScopeValue] = useState(''); const [options, setOptions] = useState<MasterOption[]>([]); const [scopes, setScopes] = useState<RoleAssignmentScope[]>([]); const [busy, setBusy] = useState(false); const [error, setError] = useState('')
   useEffect(() => { void listRoleCandidates({ page: 1, pageSize: 100 }).then((result) => setUsers(result.items)).catch((caught) => setError(toApiError(caught).message)) }, [])
-  const role = roles.find((item) => String(item.id) === roleId); const scopeTypes = role ? (SCOPE_TYPES[role.name] ?? []) : []
+  const role = roles.find((item) => String(item.id) === roleId); const scopeTypes = role ? (SCOPE_TYPES[role.isCustom ? 'HRBP' : role.name] ?? []) : []
   useEffect(() => { setScopeType(''); setScopeValue(''); setScopes([]) }, [roleId])
   useEffect(() => { let active = true; if (!scopeType) { setOptions([]); return } const loaders: Partial<Record<RoleScopeType, () => Promise<MasterOption[]>>> = { HoldingCompany: getHoldingCompanies, Lob: getLinesOfBusiness, Organisation: getOrganisations, Department: getDepartments, Location: getWorkLocations, WorkLocation: getWorkLocations, Grade: getGrades, Designation: getDesignations, EmployeeType: getEmployeeTypes, CostCenter: getCostCenters }; void loaders[scopeType]?.().then((items) => { if (active) setOptions(items) }).catch(() => { if (active) setOptions([]) }); return () => { active = false } }, [scopeType])
   const addScope = () => { if (!scopeType || !scopeValue || scopes.some((scope) => scope.scopeType === scopeType && scope.scopeEntityId === scopeValue)) return; setScopes([...scopes, { scopeType, scopeEntityId: scopeValue }]); setScopeValue('') }

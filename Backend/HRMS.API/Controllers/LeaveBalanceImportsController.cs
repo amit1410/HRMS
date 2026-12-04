@@ -1,4 +1,3 @@
-using System.Text;
 using HRMS.API.Extensions;
 using HRMS.API.Security;
 using HRMS.Application.Abstractions;
@@ -15,16 +14,20 @@ namespace HRMS.API.Controllers;
 public sealed class LeaveBalanceImportsController(ILeaveBalanceImportService service) : ControllerBase
 {
     [HttpGet("template"), HasPermission(Permissions.Leave.BalanceImport)]
-    public IActionResult Template() => File(
-        Encoding.UTF8.GetBytes("EmployeeCode,LeaveTypeCode,LeavePeriod,OpeningBalance,EffectiveDate,Remarks\r\n"),
-        "text/csv",
-        "leave-balance-import-template.csv");
+    [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
+    public async Task<IActionResult> Template(CancellationToken ct)
+    {
+        var template = await service.CreateTemplateAsync(ct);
+        return template.Succeeded
+            ? File(template.Value!, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "leave-balance-import-template.xlsx")
+            : template.ToActionResult().Result!;
+    }
 
     [HttpPost("validate"), HasPermission(Permissions.Leave.BalanceImport)]
     [RequestSizeLimit(5_000_000)]
     public async Task<ActionResult<ApiResponse<LeaveBalanceImportBatchDto>>> Validate(IFormFile file, CancellationToken ct)
     {
-        if (file is null || file.Length == 0) return Result<LeaveBalanceImportBatchDto>.Invalid("file", "A non-empty CSV file is required.").ToActionResult();
+        if (file is null || file.Length == 0) return Result<LeaveBalanceImportBatchDto>.Invalid("file", "A non-empty CSV or XLSX file is required.").ToActionResult();
         await using var stream = file.OpenReadStream();
         return (await service.ValidateAsync(file.FileName, stream, ct)).ToActionResult();
     }

@@ -1,4 +1,5 @@
 using HRMS.Application.Common;
+using HRMS.Application.DTOs.Leave;
 using HRMS.Domain.Enums;
 
 namespace HRMS.Application.Abstractions;
@@ -39,7 +40,10 @@ public sealed record LeaveRequestDetailDto(
     string LeavePeriodName,
     Guid LeavePolicyVersionId,
     IReadOnlyList<LeaveRequestDetailDayDto> RequestDays,
-    IReadOnlyList<LeaveRequestEventDto> Events);
+    IReadOnlyList<LeaveRequestEventDto> Events)
+{
+    public IReadOnlyList<LeaveWorkflowStepDto> ApprovalSteps { get; init; } = [];
+}
 
 public sealed record LeaveRequestDetailDayDto(
     DateOnly Date,

@@ -2,6 +2,8 @@ using System.Data.Common;
 using HRMS.Infrastructure.Persistence;
 using HRMS.Infrastructure.Persistence.Catalog;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
 
 internal static class EmployeeImportMigrationPlan
 {
@@ -76,6 +78,166 @@ internal static class EmployeeImportSchemaDevelopmentMigrationPlan
     public const string Database = EmployeeImportSchemaMigrationPlan.Database;
     public const string Provider = EmployeeImportSchemaMigrationPlan.Provider;
     public static IReadOnlyList<string> OrderedMigrationIds => EmployeeImportSchemaMigrationPlan.OrderedMigrationIds;
+}
+
+internal static class AnevraWelcomeInvitationMigrationPlan
+{
+    public const string Name = "welcome-invitation-anevra01";
+    public const string Catalog = "hrms_catalog";
+    public const string TenantCode = "ANEVRA01";
+    public const string TenantHost = "anevra01.localhost";
+    public const string ShardKey = "anevra01";
+    public const string Database = "hrms_anevra01";
+    public const string Provider = "MySql";
+    public const string RequiredBaselineMigrationId = "20261008032058_ReconcileConfirmationReviewRoundDefaults";
+    public static readonly Guid TenantId = Guid.Parse("f92b6b9a-512a-42b2-b653-907cc2c1f70e");
+
+    public static IReadOnlyList<string> OrderedMigrationIds { get; } = Array.AsReadOnly(new[]
+    {
+        "20261013132338_AddWelcomeInvitationCenter",
+        "20261013133934_AddWelcomeInvitationOutboxProcessing"
+    });
+}
+
+internal static class AnevraWelcomeInvitationMigrationGuard
+{
+    internal const string RecoveryCatalog = "hrms_catalog_anevra01_recovery";
+    internal const string RecoveryApproval = "ANEVRA01-SEPTEMBER-CUTOVER-20261128-02-7CF4E8";
+    internal const string SingleSessionRecoveryApproval = "ANEVRA01-SEPTEMBER-CUTOVER-20261128-04-EAE943";
+    internal const string RecoveryServerUuid = "b67ecfdc-ea69-11f1-883e-a82bdd4e8222";
+    private static readonly DateTimeOffset RecoveryWindowStart = new(2026, 11, 28, 10, 16, 0, TimeSpan.FromMinutes(330));
+    private static readonly DateTimeOffset RecoveryWindowEnd = RecoveryWindowStart.AddHours(1);
+
+    private static readonly DateTimeOffset SingleSessionWindowStart = new(2026, 11, 28, 21, 5, 0, TimeSpan.FromMinutes(330));
+    private static readonly DateTimeOffset SingleSessionWindowEnd = SingleSessionWindowStart.AddHours(1);
+
+    internal static void ValidateRecoveryWindow(DateTimeOffset now, bool singleSession = false)
+    {
+        if (singleSession)
+            Require(now >= SingleSessionWindowStart && now < SingleSessionWindowEnd,
+                "ANEVRA01 single-session recovery may run only on November 28, 2026, from 21:05 until 22:05 IST.");
+        else
+            Require(now >= RecoveryWindowStart && now < RecoveryWindowEnd,
+                "ANEVRA01 recovery may start only on November 28, 2026, from 10:16 until 11:16 IST.");
+    }
+
+    public static void ValidateTarget(Guid tenantId, string catalog, string tenantCode, string shard,
+        string database, string provider, bool recoveryMode = false, string? approval = null,
+        string? serverUuid = null, string? endpointHost = null, uint endpointPort = 0, bool singleSession = false)
+    {
+        Require(tenantId == AnevraWelcomeInvitationMigrationPlan.TenantId,
+            "Tenant ID does not match the approved ANEVRA01 identity.");
+        var normalCatalog = catalog.Equals(AnevraWelcomeInvitationMigrationPlan.Catalog, StringComparison.OrdinalIgnoreCase);
+        var approvedRecovery = recoveryMode
+            && catalog.Equals(RecoveryCatalog, StringComparison.OrdinalIgnoreCase)
+            && approval == (singleSession ? SingleSessionRecoveryApproval : RecoveryApproval)
+            && string.Equals(serverUuid, RecoveryServerUuid, StringComparison.OrdinalIgnoreCase)
+            && endpointHost == "127.0.0.1" && endpointPort == 54198;
+        Require(recoveryMode ? approvedRecovery : normalCatalog,
+            "Catalog must be hrms_catalog except for the exact approved ANEVRA01 recovery target.");
+        Require(tenantCode.Equals(AnevraWelcomeInvitationMigrationPlan.TenantCode, StringComparison.Ordinal)
+            && shard.Equals(AnevraWelcomeInvitationMigrationPlan.ShardKey, StringComparison.Ordinal),
+            "Tenant code or shard differs from the approved ANEVRA01 identity.");
+        Require(database.Equals(AnevraWelcomeInvitationMigrationPlan.Database, StringComparison.OrdinalIgnoreCase),
+            "Physical database must be hrms_anevra01.");
+        Require(provider.Equals(AnevraWelcomeInvitationMigrationPlan.Provider, StringComparison.OrdinalIgnoreCase),
+            "Provider must be MySql.");
+    }
+
+    public static void ValidatePending(IReadOnlyList<string> pending, IReadOnlyList<string> applied,
+        IReadOnlyList<string> known)
+    {
+        Require(applied.Count > 0
+            && applied[^1].Equals(AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId, StringComparison.Ordinal),
+            "ANEVRA01 migration history must end at the approved Welcome Invitation baseline.");
+        Require(applied.Count <= known.Count
+            && applied.SequenceEqual(known.Take(applied.Count), StringComparer.Ordinal),
+            "ANEVRA01 migration history is not a complete known prefix.");
+
+        var approved = AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds;
+        Require(known.Count >= applied.Count + approved.Count
+            && known.Skip(applied.Count).Take(approved.Count).SequenceEqual(approved, StringComparer.Ordinal),
+            "The next known migrations are not the approved Welcome Invitation chain.");
+        Require(pending.SequenceEqual(known.Skip(applied.Count), StringComparer.Ordinal),
+            "ANEVRA01 pending migrations do not match the known migration sequence.");
+        Require(pending.Count >= approved.Count
+            && pending.Take(approved.Count).SequenceEqual(approved, StringComparer.Ordinal),
+            "The approved Welcome Invitation migrations are not the next pending migrations in order.");
+    }
+
+    public static void ValidateApproval(bool confirm, bool backup, bool encrypted, bool retention, bool restore,
+        bool maintenance, string? approval, bool approvalAllowlisted, string? backupReference,
+        string? restoreReference)
+        => Require(confirm && backup && encrypted && retention && restore && maintenance
+            && !string.IsNullOrWhiteSpace(approval) && approvalAllowlisted
+            && !string.IsNullOrWhiteSpace(backupReference) && !string.IsNullOrWhiteSpace(restoreReference),
+            "ANEVRA01 Welcome Invitation migration requires allowlisted approval, encrypted retained backup, isolated restore evidence, and a maintenance window.");
+
+    public static void ValidateWelcomeInvitationTablesAbsent(bool batchesExists, bool attemptsExists)
+        => Require(!batchesExists && !attemptsExists,
+            "Welcome Invitation tables already exist; refusing the ANEVRA01 migration chain.");
+
+    public static void ValidateSchemaTableNames(IReadOnlyCollection<string> tableNames)
+    {
+        var names = new HashSet<string>(tableNames, StringComparer.OrdinalIgnoreCase);
+        Require(names.Contains("Tenants") && names.Contains("Employees") && names.Contains("Users"),
+            "ANEVRA01 prerequisite tables are incomplete; refusing the Welcome Invitation migration chain.");
+        Require(!names.Contains("WelcomeInvitationBatches") && !names.Contains("WelcomeInvitationAttempts"),
+            "Welcome Invitation tables already exist; refusing the ANEVRA01 migration chain.");
+    }
+
+    public static void ValidateCatalogRoute(Guid tenantId, string tenantCode, string host, string shard,
+        int status, string provider)
+    {
+        Require(tenantId == AnevraWelcomeInvitationMigrationPlan.TenantId
+            && tenantCode.Equals(AnevraWelcomeInvitationMigrationPlan.TenantCode, StringComparison.Ordinal)
+            && host.Equals(AnevraWelcomeInvitationMigrationPlan.TenantHost, StringComparison.OrdinalIgnoreCase)
+            && shard.Equals(AnevraWelcomeInvitationMigrationPlan.ShardKey, StringComparison.Ordinal)
+            && status == 1
+            && (provider.Equals(AnevraWelcomeInvitationMigrationPlan.Provider, StringComparison.OrdinalIgnoreCase)
+                || provider.Equals("2", StringComparison.Ordinal)),
+            "Catalog route is not the active approved ANEVRA01 MySQL tenant.");
+    }
+
+    public static void ValidateRuntimeIdentity(MySqlRuntimeIdentity catalog, MySqlRuntimeIdentity tenant,
+        string expectedHost, uint expectedPort, string expectedServerUuid, bool recoveryMode = false)
+    {
+        var expectedCatalog = recoveryMode ? RecoveryCatalog : AnevraWelcomeInvitationMigrationPlan.Catalog;
+        Require(catalog.Database.Equals(expectedCatalog, StringComparison.OrdinalIgnoreCase)
+            && tenant.Database.Equals(AnevraWelcomeInvitationMigrationPlan.Database, StringComparison.OrdinalIgnoreCase),
+            "Connected databases do not match the approved ANEVRA01 catalog and tenant databases.");
+        Require(catalog.Hostname.Equals(expectedHost, StringComparison.OrdinalIgnoreCase)
+            && tenant.Hostname.Equals(expectedHost, StringComparison.OrdinalIgnoreCase)
+            && catalog.Port == expectedPort && tenant.Port == expectedPort,
+            "ANEVRA01 catalog or tenant endpoint differs from the explicitly approved endpoint.");
+        Require(!string.IsNullOrWhiteSpace(expectedServerUuid)
+            && catalog.ServerUuid.Equals(expectedServerUuid, StringComparison.OrdinalIgnoreCase)
+            && tenant.ServerUuid.Equals(expectedServerUuid, StringComparison.OrdinalIgnoreCase)
+            && catalog.ServerUuid.Equals(tenant.ServerUuid, StringComparison.OrdinalIgnoreCase),
+            "ANEVRA01 catalog and tenant server UUID does not match the explicitly approved instance.");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}
+
+internal static class AnevraWelcomeInvitationMigrationExecutor
+{
+    public static Task ExecuteToTargetAsync(DbContext tenant, string targetMigration, CancellationToken token)
+        => ExecuteToTargetAsync(targetMigration,
+            (target, cancellationToken) => tenant.GetInfrastructure().GetRequiredService<Microsoft.EntityFrameworkCore.Migrations.IMigrator>()
+                .MigrateAsync(target, cancellationToken), token);
+
+    internal static Task ExecuteToTargetAsync(string targetMigration,
+        Func<string, CancellationToken, Task> migrate, CancellationToken token)
+    {
+        var expectedTarget = AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[^1];
+        if (!targetMigration.Equals(expectedTarget, StringComparison.Ordinal))
+            throw new InvalidOperationException("ANEVRA01 executor permits only the second Welcome Invitation migration as its target.");
+        return migrate(targetMigration, token);
+    }
 }
 
 internal static class EmployeeImportSchemaDevelopmentMigrationGuard
@@ -319,6 +481,9 @@ internal static class EmployeeImportMigrationGuard
             throw new InvalidOperationException("Employee Code Audit plan requires exactly its one approved migration ID.");
         var schemaSelected = string.Equals(tenantPlan, EmployeeImportSchemaMigrationPlan.Name, StringComparison.Ordinal);
         var schemaDevelopmentSelected = string.Equals(tenantPlan, EmployeeImportSchemaDevelopmentMigrationPlan.Name, StringComparison.Ordinal);
+        var anevraWelcomeSelected = string.Equals(tenantPlan, AnevraWelcomeInvitationMigrationPlan.Name, StringComparison.Ordinal);
+        var anevraWelcomeRequested = AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds.Any(
+            id => approvedInOrder.Contains(id, StringComparer.Ordinal));
         var recoveryAuditSelected = string.Equals(tenantPlan, EmployeeImportRecoveryAuditMigrationPlan.Name, StringComparison.Ordinal);
         var recoveryAuditRequested = approvedInOrder.Contains(EmployeeImportRecoveryAuditMigrationPlan.MigrationId, StringComparer.Ordinal);
         if (recoveryAuditRequested && !recoveryAuditSelected && !schemaSelected && !schemaDevelopmentSelected)
@@ -332,12 +497,16 @@ internal static class EmployeeImportMigrationGuard
             throw new InvalidOperationException("Employee Import schema plan requires exactly the ordered recovery-audit and import-schema migration IDs.");
         if (schemaDevelopmentSelected && (!tenantOnly || !approvedInOrder.SequenceEqual(EmployeeImportSchemaDevelopmentMigrationPlan.OrderedMigrationIds, StringComparer.Ordinal)))
             throw new InvalidOperationException("Employee Import development schema plan requires exactly the ordered recovery-audit and import-schema migration IDs.");
+        if (anevraWelcomeRequested && (!tenantOnly || !anevraWelcomeSelected))
+            throw new InvalidOperationException("ANEVRA01 Welcome Invitation migrations require the explicitly selected tenant-only plan.");
+        if (anevraWelcomeSelected && (!tenantOnly || !approvedInOrder.SequenceEqual(AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds, StringComparer.Ordinal)))
+            throw new InvalidOperationException("ANEVRA01 Welcome Invitation plan requires exactly its ordered two-migration chain.");
         var employeeImportSelected = string.Equals(tenantPlan, EmployeeImportMigrationPlan.Name, StringComparison.Ordinal);
         var employeeImportMigrationRequested = approvedInOrder.Any(id =>
             EmployeeImportMigrationPlan.OrderedMigrationIds.Contains(id, StringComparer.Ordinal));
         if (employeeImportMigrationRequested && (!tenantOnly || !employeeImportSelected))
             throw new InvalidOperationException("Employee Import migrations require the explicitly selected WEB1 tenant-only plan.");
-        if (tenantPlan is not null && !auditSelected && !recoveryAuditSelected && !schemaSelected && !schemaDevelopmentSelected && (!tenantOnly || !employeeImportSelected))
+        if (tenantPlan is not null && !auditSelected && !recoveryAuditSelected && !schemaSelected && !schemaDevelopmentSelected && !anevraWelcomeSelected && (!tenantOnly || !employeeImportSelected))
             throw new InvalidOperationException($"Unsupported tenant migration plan '{tenantPlan}'.");
     }
 
@@ -513,10 +682,12 @@ internal static class EmployeeImportMigrationWorkflow
 
 internal static class EmployeeImportWeb1MySqlMetadataInspector
 {
-    public static async Task<MySqlRuntimeIdentity> ReadIdentityAsync(DbContext context, CancellationToken cancellationToken)
+    public static async Task<MySqlRuntimeIdentity> ReadIdentityAsync(DbContext context, CancellationToken cancellationToken, bool requireOpenConnection = false)
     {
         var connection = context.Database.GetDbConnection();
         var openedHere = connection.State != System.Data.ConnectionState.Open;
+        if (openedHere && requireOpenConnection)
+            throw new InvalidOperationException("ANEVRA01 identity validation requires the original open maintenance connection.");
         if (openedHere) await connection.OpenAsync(cancellationToken);
         try
         {

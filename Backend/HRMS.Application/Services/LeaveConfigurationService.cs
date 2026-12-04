@@ -178,7 +178,7 @@ public sealed class LeaveConfigurationService : ILeaveConfigurationService
         var policy = await _db.LeavePolicies.Include(x => x.Versions).FirstOrDefaultAsync(x => x.Id == policyId, ct); if (policy is null) return Result<LeavePolicyEditorDto>.NotFound(NotFound);
         var version = versionId is Guid id ? await _db.LeavePolicyVersions.Include(x => x.Rules).Include(x => x.ApplicabilitySets).FirstOrDefaultAsync(x => x.Id == id && x.LeavePolicyId == policyId, ct) : policy.Versions.Where(x => x.Status is LeavePolicyVersionStatus.Draft or LeavePolicyVersionStatus.Published).OrderByDescending(x => x.VersionNumber).FirstOrDefault();
         var typeRows = version is null ? [] : await _db.LeaveTypes.AsNoTracking().Where(x => version.Rules.Select(r => r.LeaveTypeId).Contains(x.Id)).OrderBy(x => x.Code).ToListAsync(ct);
-        return Result<LeavePolicyEditorDto>.Success(new(ToDto(policy), version is null ? null : ToDto(version), typeRows.Select(x => new LeaveTypeSelectionDto(x.Id, x.Code, x.Name, x.IsActive)).ToList(), version?.ApplicabilitySets.Select(ToDto).ToList() ?? []));
+        return Result<LeavePolicyEditorDto>.Success(new(ToDto(policy), version is null ? null : ToDto(version), typeRows.Select(x => new LeaveTypeSelectionDto(x.Id, x.Code, x.Name, x.IsActive)).ToList(), version is null ? [] : LeaveApplicability.ReadGroups(version.ApplicabilitySets).Select(ToDto).ToList()));
     }
 
     public async Task<Result<LeavePolicyEditorDto>> BeginEditAsync(Guid policyId, CancellationToken ct = default)
@@ -291,7 +291,8 @@ public sealed class LeaveConfigurationService : ILeaveConfigurationService
                 if (x.CancellationRule is not null) cloned.CancellationRule = new LeavePolicyCancellationRule { Id = Guid.NewGuid(), TenantId = version.TenantId, LeavePolicyRuleId = cloned.Id, WithdrawAllowed = x.CancellationRule.WithdrawAllowed, CancelAllowed = x.CancellationRule.CancelAllowed, ModifyAllowed = x.CancellationRule.ModifyAllowed };
                 return cloned;
             }).ToList();
-            version.ApplicabilitySets = source.ApplicabilitySets.Select(x => CloneSet(x, version.TenantId, version.Id)).ToList();
+            version.ApplicabilitySets = LeaveApplicability.ReadGroups(source.ApplicabilitySets)
+                .SelectMany(group => (group with { Id = Guid.NewGuid() }).WriteRows(version.TenantId, version.Id)).ToList();
         }
         _db.LeavePolicyVersions.Add(version); try { await _db.SaveChangesAsync(ct); } catch (DbUpdateException) { return Result<LeavePolicyVersionDto>.Conflict("The version number was allocated concurrently. Retry creating the Draft."); }
         return Result<LeavePolicyVersionDto>.Success(ToDto(version), "Draft version created.");
@@ -335,15 +336,23 @@ public sealed class LeaveConfigurationService : ILeaveConfigurationService
     public async Task<Result<IReadOnlyList<LeaveApplicabilityGroupDto>>> GetApplicabilityAsync(Guid policyId, Guid versionId, CancellationToken ct = default)
     {
         var version = await VersionAsync(policyId, versionId, ct); if (version is null) return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.NotFound(NotFound);
-        return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Success(version.ApplicabilitySets.Select(ToDto).ToList());
+        return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Success(LeaveApplicability.ReadGroups(version.ApplicabilitySets).Select(ToDto).ToList());
     }
 
     public async Task<Result<IReadOnlyList<LeaveApplicabilityGroupDto>>> SetApplicabilityAsync(Guid policyId, Guid versionId, LeaveApplicabilityRequest request, CancellationToken ct = default)
     {
         var version = await VersionAsync(policyId, versionId, ct); if (version is null) return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.NotFound(NotFound); if (version.Status != LeavePolicyVersionStatus.Draft) return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Conflict("Published and Retired versions are immutable.");
         if (!TokenMatches(version, request.ConcurrencyToken)) return Conflict<IReadOnlyList<LeaveApplicabilityGroupDto>>("Configuration changed by another user. Reload before saving.");
-        var errors = await ValidateGroupsAsync(request.Groups, ct); if (errors.Count != 0) return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Invalid("Applicability groups are invalid.", errors);
-        _db.LeavePolicyApplicabilitySets.RemoveRange(version.ApplicabilitySets); var groups = request.Groups.Select(x => ToEntity(x, version.Id)).ToList(); _db.LeavePolicyApplicabilitySets.AddRange(groups); version.ModifiedDate = DateTime.UtcNow; await _db.SaveChangesAsync(ct);
+        var errors = LeaveApplicability.ValidateRequests(request.Groups);
+        if (errors.Count != 0) return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Invalid("Applicability groups are invalid.", errors);
+        var groups = request.Groups.Select(LeaveApplicability.FromRequest).ToList();
+        errors = await LeaveApplicability.ValidateGroupsAsync(_db, groups, version.TenantId, ct);
+        if (errors.Count != 0) return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Invalid("Applicability groups are invalid.", errors);
+        _db.LeavePolicyApplicabilitySets.RemoveRange(version.ApplicabilitySets);
+        _db.LeavePolicyApplicabilitySets.AddRange(groups.SelectMany(group => group.WriteRows(version.TenantId, version.Id)));
+        version.ModifiedDate = DateTime.UtcNow;
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException) { return Conflict<IReadOnlyList<LeaveApplicabilityGroupDto>>("Configuration changed by another user. Reload before saving."); }
         return Result<IReadOnlyList<LeaveApplicabilityGroupDto>>.Success(groups.Select(ToDto).ToList());
     }
 
@@ -645,7 +654,8 @@ public sealed class LeaveConfigurationService : ILeaveConfigurationService
         foreach (var rule in active) errors.AddRange(ValidatePublishAttachmentRule(rule.AttachmentRule));
         var clubbing = await _db.LeavePolicyClubbingRules.Where(x => x.LeavePolicyVersionId == version.Id).ToListAsync(ct); errors.AddRange(ValidateClubbing(clubbing, version, active));
         if (clubbing.Count != 0) errors.Add(new("clubbing", "Advanced leave clubbing rules are not supported yet and cannot be published."));
-        var groups = await _db.LeavePolicyApplicabilitySets.Where(x => x.LeavePolicyVersionId == version.Id).ToListAsync(ct); errors.AddRange(await ValidateGroupsAsync(groups.Select(ToRequest).ToList(), ct));
+        var groups = await _db.LeavePolicyApplicabilitySets.Where(x => x.LeavePolicyVersionId == version.Id).ToListAsync(ct);
+        errors.AddRange(await LeaveApplicability.ValidateGroupsAsync(_db, LeaveApplicability.ReadGroups(groups), version.TenantId, ct));
         var predecessors = await _db.LeavePolicyVersions
             .Where(x => x.Id != version.Id && x.LeavePolicyId == version.LeavePolicyId && x.Status == LeavePolicyVersionStatus.Published && x.EffectiveFrom <= (version.EffectiveTo ?? DateOnly.MaxValue) && (x.EffectiveTo == null || version.EffectiveFrom <= x.EffectiveTo))
             .ToListAsync(ct);
@@ -674,30 +684,6 @@ public sealed class LeaveConfigurationService : ILeaveConfigurationService
                 result.Add(new("overlapAcknowledgement", $"This policy overlaps published policy '{other.LeavePolicy!.Name}' for {shared.Count} Leave Type(s) and will take precedence because its priority is {version.Priority} versus {other.Priority}. Acknowledge the intentional override before publishing."));
         }
         return result;
-    }
-
-    private async Task<List<ValidationError>> ValidateGroupsAsync(IEnumerable<LeaveApplicabilityGroupRequest> groups, CancellationToken ct)
-    {
-        var errors = new List<ValidationError>();
-        foreach (var group in groups)
-        {
-            if (group.Gender is not null && !Enum.IsDefined(group.Gender.Value)) errors.Add(new("gender", "Gender is invalid."));
-            errors.AddRange(await MissingRefsAsync(group, ct));
-            if (group.LobId is Guid lob && group.HoldingCompanyId is Guid holding && !await _db.LinesOfBusiness.AnyAsync(x => x.Id == lob && x.HoldingCompanyId == holding, ct)) errors.Add(new("holdingCompanyId", "The selected LOB does not belong to the selected Holding Company."));
-            if (group.SubDepartmentId is Guid sub && group.DepartmentId is Guid dep && !await _db.SubDepartments.AnyAsync(x => x.Id == sub && x.DepartmentId == dep, ct)) errors.Add(new("departmentId", "The selected SubDepartment does not belong to the selected Department."));
-            if (group.SectionId is Guid section && group.SubDepartmentId is Guid subDep && !await _db.Sections.AnyAsync(x => x.Id == section && x.SubDepartmentId == subDep, ct)) errors.Add(new("subDepartmentId", "The selected Section does not belong to the selected SubDepartment."));
-            if (group.SubSectionId is Guid subSection && group.SectionId is Guid sectionId && !await _db.SubSections.AnyAsync(x => x.Id == subSection && x.SectionId == sectionId, ct)) errors.Add(new("sectionId", "The selected SubSection does not belong to the selected Section."));
-            if (group.SubFunctionId is Guid subFunction && group.FunctionId is Guid function && !await _db.SubFunctions.AnyAsync(x => x.Id == subFunction && x.FunctionId == function, ct)) errors.Add(new("functionId", "The selected SubFunction does not belong to the selected Function."));
-        }
-        return errors;
-    }
-
-    private async Task<List<ValidationError>> MissingRefsAsync(LeaveApplicabilityGroupRequest x, CancellationToken ct)
-    {
-        var errors = new List<ValidationError>();
-        async Task Check(string field, Guid? id, Func<Guid, Task<bool>> exists) { if (id is Guid value && !await exists(value)) errors.Add(new(field, "The selected master must belong to this tenant and be active.")); }
-        await Check("holdingCompanyId", x.HoldingCompanyId, id => _db.HoldingCompanies.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("lobId", x.LobId, id => _db.LinesOfBusiness.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("organisationId", x.OrganisationId, id => _db.Organisations.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("departmentId", x.DepartmentId, id => _db.Departments.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("subDepartmentId", x.SubDepartmentId, id => _db.SubDepartments.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("sectionId", x.SectionId, id => _db.Sections.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("subSectionId", x.SubSectionId, id => _db.SubSections.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("functionId", x.FunctionId, id => _db.Functions.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("subFunctionId", x.SubFunctionId, id => _db.SubFunctions.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("gradeId", x.GradeId, id => _db.Grades.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("designationId", x.DesignationId, id => _db.Designations.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("employeeTypeId", x.EmployeeTypeId, id => _db.EmployeeTypes.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("countryLocationId", x.CountryLocationId, id => _db.Countries.AnyAsync(y => y.Id == id, ct)); await Check("workLocationId", x.WorkLocationId, id => _db.WorkLocations.AnyAsync(y => y.Id == id && y.IsActive, ct)); await Check("costCenterId", x.CostCenterId, id => _db.CostCenters.AnyAsync(y => y.Id == id && y.IsActive, ct));
-        return errors;
     }
 
     private async Task<LeavePolicy?> PolicyAsync(Guid id, CancellationToken ct) => await _db.LeavePolicies.FirstOrDefaultAsync(x => x.Id == id, ct);
@@ -819,15 +805,16 @@ public sealed class LeaveConfigurationService : ILeaveConfigurationService
     private static LeaveTypeDto ToDto(LeaveType x) => new(x.Id, x.Code, x.Name, x.Description, x.DefaultUnit, x.IsPaid, x.IsCompOff, x.IsActive, x.CreatedDate, x.ModifiedDate, Token(x));
     private static LeavePeriodDto ToDto(LeavePeriod x) => new(x.Id, x.Code, x.Name, x.StartDate, x.EndDate, x.IsActive, x.CreatedDate, x.ModifiedDate, Token(x));
     private static LeavePolicyDto ToDto(LeavePolicy x, int overlapCount = 0) { var current = x.Versions?.Where(v => v.Status == LeavePolicyVersionStatus.Published).OrderByDescending(v => v.EffectiveFrom).FirstOrDefault(); return new(x.Id, x.Code, x.Name, x.Description, x.IsActive, x.Versions?.Count ?? 0, current?.VersionNumber, x.CreatedDate, x.ModifiedDate, Token(x), overlapCount); }
-    private static LeavePolicyVersionDto ToDto(LeavePolicyVersion x) => new(x.Id, x.VersionNumber, x.EffectiveFrom, x.EffectiveTo, x.Status, x.Priority, x.Rules?.Count(r => r.IsActive) ?? 0, x.ApplicabilitySets?.Count ?? 0, x.CreatedDate, x.CreatedBy, x.ModifiedDate, Token(x), new(x.Status == LeavePolicyVersionStatus.Draft, x.Status == LeavePolicyVersionStatus.Draft, x.Status == LeavePolicyVersionStatus.Draft, x.Status == LeavePolicyVersionStatus.Published, x.Status == LeavePolicyVersionStatus.Draft, true));
-    private static LeaveApplicabilityGroupDto ToDto(LeavePolicyApplicabilitySet x) => new(x.Id, x.Gender, x.HoldingCompanyId, x.LobId, x.OrganisationId, x.DepartmentId, x.SubDepartmentId, x.SectionId, x.SubSectionId, x.FunctionId, x.SubFunctionId, x.GradeId, x.DesignationId, x.EmployeeTypeId, x.CountryLocationId, x.WorkLocationId, x.CostCenterId);
+    private static LeavePolicyVersionDto ToDto(LeavePolicyVersion x) => new(x.Id, x.VersionNumber, x.EffectiveFrom, x.EffectiveTo, x.Status, x.Priority, x.Rules?.Count(r => r.IsActive) ?? 0, x.ApplicabilitySets.Select(LeaveApplicability.GroupId).Distinct().Count(), x.CreatedDate, x.CreatedBy, x.ModifiedDate, Token(x), new(x.Status == LeavePolicyVersionStatus.Draft, x.Status == LeavePolicyVersionStatus.Draft, x.Status == LeavePolicyVersionStatus.Draft, x.Status == LeavePolicyVersionStatus.Published, x.Status == LeavePolicyVersionStatus.Draft, true));
+    private static LeaveApplicabilityGroupDto ToDto(LeaveApplicability x) => new(x.Id, x.Gender,
+        x.Single("holdingCompanyId"), x.Single("lobId"), x.Single("organisationId"), x.Single("departmentId"),
+        x.Single("subDepartmentId"), x.Single("sectionId"), x.Single("subSectionId"), x.Single("functionId"),
+        x.Single("subFunctionId"), x.Single("gradeId"), x.Single("designationId"), x.Single("employeeTypeId"),
+        x.Single("countryLocationId"), x.Single("workLocationId"), x.Single("costCenterId"), x.Values);
     private static LeavePolicyEligibilityRuleDto ToDto(LeavePolicyEligibilityRule x) => new(x.Id, x.LeavePolicyRuleId, x.EligibilityMode, x.MinimumServiceValue, x.MinimumServiceUnit, x.ProbationMode, x.NoticePeriodMode, Token(x));
     private static LeavePolicyEntitlementRuleDto ToDto(LeavePolicyEntitlementRule x) => new(x.Id, x.LeavePolicyRuleId, x.EntitlementMode, x.EntitlementSource, x.EntitlementQuantity, x.AccrualFrequency, x.AccrualTiming, x.ProratePartialPeriod, x.MaximumAccumulation, x.CarryForwardEnabled, x.MaximumCarryForwardQuantity, x.CarryForwardExpiryDays, Token(x));
     private static LeavePolicyRequestRuleDto ToDto(LeavePolicyRequestRule x) => new(x.Id, x.LeavePolicyRuleId, x.MinimumRequestQuantity, x.MaximumRequestQuantity, x.MaximumConsecutiveQuantity, x.MinimumAdvanceNoticeDays, x.BackdatedRequestMode, x.MaximumBackdatedDays, x.MaximumRequestsPerPeriod, x.MaximumQuantityPerPeriod, x.RequestLimitPeriod, x.PartialDayMode, Token(x));
     private static LeavePolicyCalendarRuleDto ToDto(LeavePolicyCalendarRule x) => new(x.Id, x.LeavePolicyRuleId, x.HolidayTreatment, x.WeekOffTreatment, x.SandwichMode, x.ApplyToPrefix, x.ApplyToSuffix, x.ApplyToBetween, Token(x));
     private static LeavePolicyAttachmentRuleDto ToDto(LeavePolicyAttachmentRule x) => new(x.Id, x.LeavePolicyRuleId, x.AttachmentRequirement, x.ThresholdQuantity, x.DocumentLabel, Token(x));
     private static LeavePolicyCancellationRuleDto ToDto(LeavePolicyCancellationRule x) => new(x.Id, x.LeavePolicyRuleId, x.WithdrawAllowed, x.CancelAllowed, x.ModifyAllowed, Token(x));
-    private static LeaveApplicabilityGroupRequest ToRequest(LeavePolicyApplicabilitySet x) => new() { Gender = x.Gender, HoldingCompanyId = x.HoldingCompanyId, LobId = x.LobId, OrganisationId = x.OrganisationId, DepartmentId = x.DepartmentId, SubDepartmentId = x.SubDepartmentId, SectionId = x.SectionId, SubSectionId = x.SubSectionId, FunctionId = x.FunctionId, SubFunctionId = x.SubFunctionId, GradeId = x.GradeId, DesignationId = x.DesignationId, EmployeeTypeId = x.EmployeeTypeId, CountryLocationId = x.CountryLocationId, WorkLocationId = x.WorkLocationId, CostCenterId = x.CostCenterId };
-    private LeavePolicyApplicabilitySet ToEntity(LeaveApplicabilityGroupRequest x, Guid versionId) => new() { Id = Guid.NewGuid(), TenantId = _tenant.TenantId!.Value, LeavePolicyVersionId = versionId, Gender = x.Gender, HoldingCompanyId = x.HoldingCompanyId, LobId = x.LobId, OrganisationId = x.OrganisationId, DepartmentId = x.DepartmentId, SubDepartmentId = x.SubDepartmentId, SectionId = x.SectionId, SubSectionId = x.SubSectionId, FunctionId = x.FunctionId, SubFunctionId = x.SubFunctionId, GradeId = x.GradeId, DesignationId = x.DesignationId, EmployeeTypeId = x.EmployeeTypeId, CountryLocationId = x.CountryLocationId, WorkLocationId = x.WorkLocationId, CostCenterId = x.CostCenterId };
-    private static LeavePolicyApplicabilitySet CloneSet(LeavePolicyApplicabilitySet x, Guid tenantId, Guid versionId) => new() { Id = Guid.NewGuid(), TenantId = tenantId, LeavePolicyVersionId = versionId, Gender = x.Gender, HoldingCompanyId = x.HoldingCompanyId, LobId = x.LobId, OrganisationId = x.OrganisationId, DepartmentId = x.DepartmentId, SubDepartmentId = x.SubDepartmentId, SectionId = x.SectionId, SubSectionId = x.SubSectionId, FunctionId = x.FunctionId, SubFunctionId = x.SubFunctionId, GradeId = x.GradeId, DesignationId = x.DesignationId, EmployeeTypeId = x.EmployeeTypeId, CountryLocationId = x.CountryLocationId, WorkLocationId = x.WorkLocationId, CostCenterId = x.CostCenterId };
 }

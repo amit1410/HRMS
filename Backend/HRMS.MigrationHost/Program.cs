@@ -21,6 +21,8 @@ return await MigrationHost.RunAsync(args);
 internal static class MigrationHost
 {
     private const string ApiUserSecretsId = "af221e70-58f4-4c5b-bbf0-034f30422395";
+    private const string Web4WorkflowApplicabilityPlan = "leave-workflow-applicability-web4";
+    private const string WorkflowApplicabilityMigration = "20261204090000_AddLeaveWorkflowApplicability";
     internal static readonly IReadOnlySet<string> TenantOnlyApprovedMigrations = new HashSet<string>(StringComparer.Ordinal)
     {
         "20261013132338_AddWelcomeInvitationCenter",
@@ -161,13 +163,65 @@ internal static class MigrationHost
 
     private static async Task<int> ValidateAsync(IConfiguration config, Arguments args)
     {
+        if (args.AnevraSingleSessionMaintenance)
+        {
+            if (args.AnevraRecoveryRehearsal is not { } rehearsal
+                || args.TenantId != AnevraWelcomeInvitationMigrationPlan.TenantId
+                || args.TenantCode != AnevraWelcomeInvitationMigrationPlan.TenantCode
+                || args.ShardKey != AnevraWelcomeInvitationMigrationPlan.ShardKey
+                || args.Catalog != AnevraWelcomeInvitationMigrationGuard.RecoveryCatalog
+                || ParseProvider(args.Provider) != DatabaseProviderType.MySql)
+                throw new ArgumentException("Single-session validation requires the exact ANEVRA01 recovery target and rehearsal.");
+            var maintenance = await OpenTargetAsync(config, args, anevraSeptemberRecovery: true);
+            await using (maintenance.Catalog)
+            await using (maintenance.Tenant)
+                await AnevraSingleSessionMaintenance.RunAsync(maintenance.Tenant, AnevraSeptemberRecovery.Load(rehearsal),
+                    RequiredArgument(args.ExpectedServerHostname, "expected-server-hostname"), 54198,
+                    AnevraSeptemberRecovery.RecoveryUuid, static () => { }, execute: false, args.CancellationToken);
+            Console.WriteLine("VALIDATE OK: ANEVRA01 single-session writer isolation and original baseline verified read-only.");
+            return 0;
+        }
+        if (args.VerifyAnevraWriteIsolation && args.AnevraRecoveryRehearsal is null)
+            throw new ArgumentException("Writer isolation validation requires the ANEVRA01 recovery rehearsal.");
         var target = await OpenTargetAsync(config, args);
         await using (target.Catalog)
         await using (target.Tenant)
         {
+            if (args.VerifyAnevraWriteIsolation)
+                ValidateAnevraIsolationConnections(target);
             await CheckIdentityAsync(target, args);
             await ReportAsync("catalog", target.Catalog, args.CancellationToken);
-            await ReportAsync($"tenant {args.TenantCode}", target.Tenant, args.CancellationToken);
+            if (args.AnevraRecoveryRehearsal is { } evidencePath)
+            {
+                if (args.TenantCode != AnevraWelcomeInvitationMigrationPlan.TenantCode
+                    || args.TenantId != AnevraWelcomeInvitationMigrationPlan.TenantId
+                    || args.ShardKey != AnevraWelcomeInvitationMigrationPlan.ShardKey
+                    || !string.Equals(target.Tenant.Database.GetDbConnection().Database, AnevraWelcomeInvitationMigrationPlan.Database, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("ANEVRA01 recovery validation target does not match the approved tenant identity.");
+                var recovery = AnevraSeptemberRecovery.Load(evidencePath);
+                await AnevraSeptemberRecovery.ValidateRecoveryServerUuidAsync(target.Tenant, args.CancellationToken);
+                if (args.VerifyAnevraWriteIsolation)
+                {
+                    var catalogRuntime = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Catalog, args.CancellationToken);
+                    var tenantRuntime = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Tenant, args.CancellationToken);
+                    AnevraWelcomeInvitationMigrationGuard.ValidateRuntimeIdentity(catalogRuntime, tenantRuntime,
+                        RequiredArgument(args.ExpectedServerHostname, "expected-server-hostname"), 54198,
+                        AnevraSeptemberRecovery.RecoveryUuid, recoveryMode: true);
+                    await VerifyAnevraTenantHostAsync(target.Catalog, args.TenantId, args.CancellationToken);
+                    await AnevraRecoveryWriteIsolation.VerifyAsync(target.Tenant, null, args.CancellationToken);
+                    Console.WriteLine("ANEVRA01 DATABASE WRITE ISOLATION OK");
+                }
+                var applied = (await target.Tenant.Database.GetAppliedMigrationsAsync(args.CancellationToken)).ToArray();
+                var pending = await PendingAsync(target.Tenant, args.CancellationToken);
+                var known = target.Tenant.Database.GetMigrations().ToArray();
+                recovery.ValidateStartingHistory(applied, pending, known);
+                await AnevraSeptemberRecovery.ValidateStartingSchemaAsync(target.Tenant, args.CancellationToken);
+                Console.WriteLine($"tenant {args.TenantCode}: provider={target.Tenant.Database.ProviderName}; applied={applied.Length}; pending={pending.Count}; ANEVRA01 rehearsed legacy history and schema verified read-only.");
+            }
+            else
+            {
+                await ReportAsync($"tenant {args.TenantCode}", target.Tenant, args.CancellationToken);
+            }
             if (target.Provider == DatabaseProviderType.MySql)
             {
                 var recoveryAuditTableExists = await RecoveryAuditTableExistsAsync(target.Tenant, args.CancellationToken);
@@ -180,7 +234,22 @@ internal static class MigrationHost
 
     private static async Task<int> MigrateAsync(IConfiguration config, Arguments args)
     {
-        EmployeeImportMigrationGuard.ValidatePlanSelection(args.TenantOnly, args.TenantPlan, args.ApprovedMigrationOrder);
+        if (args.AnevraSingleSessionMaintenance && (!args.TenantOnly || args.AnevraRecoveryRehearsal is null
+            || args.TenantPlan != AnevraWelcomeInvitationMigrationPlan.Name))
+            throw new ArgumentException("Single-session execution is restricted to the ANEVRA01 recovery plan.");
+        if (args.TenantPlan == Web4WorkflowApplicabilityPlan ||
+            (args.TenantCode == "WEB4" && args.ApprovedMigrations.Contains(WorkflowApplicabilityMigration)))
+        {
+            if (!args.TenantOnly || args.TenantPlan != Web4WorkflowApplicabilityPlan ||
+                !args.ApprovedMigrationOrder.SequenceEqual([WorkflowApplicabilityMigration], StringComparer.Ordinal))
+                throw new InvalidOperationException("The workflow applicability migration requires the exact WEB4 tenant-only plan.");
+        }
+        else
+        {
+            EmployeeImportMigrationGuard.ValidatePlanSelection(args.TenantOnly, args.TenantPlan, args.ApprovedMigrationOrder);
+        }
+        if (args.AnevraRecoveryRehearsal is not null && args.TenantPlan != AnevraWelcomeInvitationMigrationPlan.Name)
+            throw new InvalidOperationException("ANEVRA01 recovery evidence is only valid for the ANEVRA01 Welcome Invitation plan.");
         if (args.LocalDevelopmentPolicy && (!args.TenantOnly || args.TenantPlan != EmployeeImportRecoveryAuditMigrationPlan.Name))
             throw new InvalidOperationException("The local-development policy is available only for the explicit WEB1 recovery-audit tenant plan.");
         var developmentSchemaPlan = args.TenantOnly && string.Equals(
@@ -230,7 +299,7 @@ internal static class MigrationHost
 
     private static async Task MigrateTenantOnlyAsync(IConfiguration config, Arguments args)
     {
-        if (args.TenantPlan is not null)
+        if (args.TenantPlan is not null and not Web4WorkflowApplicabilityPlan)
         {
             if (string.Equals(args.TenantPlan, EmployeeCodeAuditMigrationPlan.Name, StringComparison.Ordinal))
             {
@@ -252,16 +321,30 @@ internal static class MigrationHost
                 await MigrateEmployeeImportSchemaDevelopmentTenantOnlyAsync(config, args);
                 return;
             }
+            if (string.Equals(args.TenantPlan, AnevraWelcomeInvitationMigrationPlan.Name, StringComparison.Ordinal))
+            {
+                await MigrateAnevraWelcomeInvitationTenantOnlyAsync(config, args);
+                return;
+            }
             if (!string.Equals(args.TenantPlan, EmployeeImportMigrationPlan.Name, StringComparison.Ordinal))
                 throw new InvalidOperationException($"Unsupported tenant-only migration plan '{args.TenantPlan}'.");
             await MigrateEmployeeImportTenantOnlyAsync(config, args);
             return;
         }
 
+        IReadOnlySet<string> approved = TenantOnlyApprovedMigrations;
+        if (args.TenantPlan == Web4WorkflowApplicabilityPlan)
+        {
+            if (args.Catalog != "hrms_catalog_anevra01_recovery" || args.TenantCode != "WEB4" || args.ShardKey != "web4" ||
+                args.TenantId != Guid.Parse("892a2f98-105a-4126-96d6-046237931332") || args.Database != "hrms_managed_web4")
+                throw new InvalidOperationException("The workflow applicability plan requires the exact WEB4 tenant and recovery catalog.");
+            approved = new HashSet<string>(StringComparer.Ordinal) { WorkflowApplicabilityMigration };
+        }
+
         if (ParseProvider(args.Provider) != DatabaseProviderType.MySql)
             throw new InvalidOperationException("--tenant-only is restricted to the MySql tenant provider.");
-        if (!TenantOnlyApprovedMigrations.SetEquals(args.ApprovedMigrations))
-            throw new InvalidOperationException("--tenant-only requires exactly the two approved tenant migration IDs via --approved-migrations.");
+        if (!approved.SetEquals(args.ApprovedMigrations))
+            throw new InvalidOperationException("--tenant-only requires the exact migration IDs for the selected plan via --approved-migrations.");
         if (string.IsNullOrWhiteSpace(args.Database))
             throw new InvalidOperationException("--tenant-only requires --database with the expected physical tenant database name.");
         var tenantOnlyAllowlist = config.GetSection("MigrationHost:AllowedTenants").Get<string[]>() ?? [];
@@ -275,7 +358,7 @@ internal static class MigrationHost
             await CheckIdentityAsync(target, args);
             CheckTenantDatabase(target.Tenant, args.Database);
             var pending = await PendingAsync(target.Tenant, args.CancellationToken);
-            CheckApproved(pending, TenantOnlyApprovedMigrations, "tenant");
+            CheckApproved(pending, approved, "tenant");
             await ValidateCompleteTenantHistoryAsync(target.Tenant, args.CancellationToken);
             Console.WriteLine($"BEFORE: tenant pending={pending.Count}; catalog migration history was not queried.");
 
@@ -285,9 +368,9 @@ internal static class MigrationHost
             await CheckIdentityAsync(target, args);
             CheckTenantDatabase(target.Tenant, args.Database);
             var lockedPending = await PendingAsync(target.Tenant, args.CancellationToken);
-            CheckApproved(lockedPending, TenantOnlyApprovedMigrations, "tenant");
+            CheckApproved(lockedPending, approved, "tenant");
             await ValidateCompleteTenantHistoryAsync(target.Tenant, args.CancellationToken);
-            await TenantOnlyMigrationExecutor.ExecuteAsync(target.Tenant, lockedPending, TenantOnlyApprovedMigrations, args.CancellationToken);
+            await TenantOnlyMigrationExecutor.ExecuteAsync(target.Tenant, lockedPending, approved, args.CancellationToken);
             await ReportAsync($"tenant {args.TenantCode} after", target.Tenant, args.CancellationToken);
             Console.WriteLine("TENANT-ONLY MIGRATE OK: approved MySQL tenant migrations applied; catalog schema and history were not accessed for migration.");
         }
@@ -522,6 +605,135 @@ internal static class MigrationHost
         }
     }
 
+    private static async Task MigrateAnevraWelcomeInvitationTenantOnlyAsync(IConfiguration config, Arguments args)
+    {
+        var recovery = args.AnevraRecoveryRehearsal is { } rehearsalPath ? AnevraSeptemberRecovery.Load(rehearsalPath) : null;
+        var expectedHost = RequiredArgument(args.ExpectedEndpointHost, "expected-endpoint-host");
+        var expectedPort = RequiredPort(args.ExpectedEndpointPort);
+        var expectedServerUuid = RequiredArgument(args.ExpectedServerUuid, "expected-server-uuid");
+        var expectedRuntimeHostname = recovery is null
+            ? expectedHost : RequiredArgument(args.ExpectedServerHostname, "expected-server-hostname");
+        AnevraWelcomeInvitationMigrationGuard.ValidateTarget(args.TenantId, args.Catalog, args.TenantCode,
+            args.ShardKey, args.Database ?? "", args.Provider, recovery is not null, args.Approval,
+            expectedServerUuid, expectedHost, expectedPort, args.AnevraSingleSessionMaintenance);
+        var allowedApprovals = config.GetSection("MigrationHost:AllowedApprovals:AnevraWelcomeInvitation").Get<string[]>() ?? [];
+        AnevraWelcomeInvitationMigrationGuard.ValidateApproval(args.Confirm, args.BackupVerified,
+            args.BackupEncrypted, args.RetentionApproved, args.RestoreReady, args.MaintenanceWindow,
+            args.Approval, args.Approval is not null && allowedApprovals.Contains(args.Approval, StringComparer.Ordinal),
+            args.BackupReference, args.RestoreTestReference);
+
+        var expectedAllowlist = $"{AnevraWelcomeInvitationMigrationPlan.TenantCode}:{AnevraWelcomeInvitationMigrationPlan.TenantId}:{AnevraWelcomeInvitationMigrationPlan.ShardKey}:{AnevraWelcomeInvitationMigrationPlan.Database}";
+        var tenantAllowlist = config.GetSection("MigrationHost:AllowedTenants").Get<string[]>() ?? [];
+        if (!tenantAllowlist.Contains(expectedAllowlist, StringComparer.Ordinal))
+            throw new InvalidOperationException("ANEVRA01 Welcome Invitation target is not in MigrationHost:AllowedTenants.");
+
+        if (recovery is not null)
+        {
+            AnevraWelcomeInvitationMigrationGuard.ValidateRecoveryWindow(DateTimeOffset.UtcNow, args.AnevraSingleSessionMaintenance);
+            AnevraSeptemberRecovery.ValidateEndpoint(config["MigrationHost:AnevraSeptemberRecovery:ServerUuid"], expectedServerUuid, expectedPort);
+            if (!args.IsolatedRestoreTested || !args.WorkersPaused)
+                throw new InvalidOperationException("ANEVRA01 recovery requires a tested isolated restore and paused workers.");
+        }
+        var target = await OpenTargetAsync(config, args, recovery is not null);
+        await using (target.Catalog)
+        await using (target.Tenant)
+        {
+            if (args.AnevraSingleSessionMaintenance)
+            {
+                await AnevraSingleSessionMaintenance.RunAsync(target.Tenant, recovery!, expectedRuntimeHostname,
+                    expectedPort, expectedServerUuid, () => AnevraWelcomeInvitationMigrationGuard.ValidateRecoveryWindow(DateTimeOffset.UtcNow, singleSession: true),
+                    execute: true, args.CancellationToken);
+                return;
+            }
+            if (recovery is not null)
+                ValidateAnevraIsolationConnections(target);
+            var catalogRuntime = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Catalog, args.CancellationToken);
+            var tenantRuntime = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Tenant, args.CancellationToken);
+            AnevraWelcomeInvitationMigrationGuard.ValidateRuntimeIdentity(
+                catalogRuntime, tenantRuntime, expectedRuntimeHostname, expectedPort, expectedServerUuid, recovery is not null);
+            await CheckIdentityAsync(target, args);
+            await VerifyAnevraTenantHostAsync(target.Catalog, args.TenantId, args.CancellationToken);
+            EnsureTenantDatabase(target.Tenant, AnevraWelcomeInvitationMigrationPlan.Database);
+            if (!string.Equals(target.Tenant.Database.ProviderName, "MySql.EntityFrameworkCore", StringComparison.Ordinal)
+                || !string.Equals(target.Catalog.Database.ProviderName, "MySql.EntityFrameworkCore", StringComparison.Ordinal))
+                throw new InvalidOperationException("ANEVRA01 plan did not resolve to the expected MySQL EF provider.");
+
+            var lockName = $"tenant-{args.TenantId}";
+            string? heldLock = null;
+            await EmployeeCodeAuditMigrationWorkflow.ExecuteAsync(
+                async token =>
+                {
+                    var lockedCatalogRuntime = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Catalog, token);
+                    var lockedTenantRuntime = await EmployeeImportWeb1MySqlMetadataInspector.ReadIdentityAsync(target.Tenant, token);
+                    AnevraWelcomeInvitationMigrationGuard.ValidateRuntimeIdentity(
+                        lockedCatalogRuntime, lockedTenantRuntime, expectedRuntimeHostname, expectedPort, expectedServerUuid, recovery is not null);
+                    await CheckIdentityAsync(target, args);
+                    await VerifyAnevraTenantHostAsync(target.Catalog, args.TenantId, token);
+                    EnsureTenantDatabase(target.Tenant, AnevraWelcomeInvitationMigrationPlan.Database);
+                    var pending = await PendingAsync(target.Tenant, token);
+                    var applied = (await target.Tenant.Database.GetAppliedMigrationsAsync(token)).ToArray();
+                    var known = target.Tenant.Database.GetMigrations().ToArray();
+                    if (recovery is null)
+                        AnevraWelcomeInvitationMigrationGuard.ValidatePending(pending, applied, known);
+                    else
+                    {
+                        recovery.ValidateStartingHistory(applied, pending, known);
+                        await AnevraSeptemberRecovery.ValidateStartingSchemaAsync(target.Tenant, token);
+                        await AnevraRecoveryWriteIsolation.VerifyAsync(target.Tenant, heldLock, token);
+                    }
+                    var tables = await ReadWelcomeInvitationTablesAsync(target.Tenant, token);
+                    AnevraWelcomeInvitationMigrationGuard.ValidateSchemaTableNames(tables);
+                    return (pending, true);
+                },
+                async token =>
+                {
+                    var migrationLock = await MigrationLock.AcquireAsync(target.Tenant, lockName, token);
+                    heldLock = MigrationLock.ResourceName(lockName);
+                    return migrationLock;
+                },
+                async (state, token) =>
+                {
+                    if (recovery is not null)
+                    {
+                        AnevraWelcomeInvitationMigrationGuard.ValidateRecoveryWindow(DateTimeOffset.UtcNow);
+                        await AnevraRecoveryWriteIsolation.VerifyAsync(target.Tenant, heldLock, token);
+                        await AnevraSeptemberRecovery.ApplyPrerequisitesAsync(target.Tenant, token);
+                        var applied = (await target.Tenant.Database.GetAppliedMigrationsAsync(token)).ToArray();
+                        var canonical = recovery.ValidateCompletedHistory(applied, welcomeApplied: false);
+                        var pending = await PendingAsync(target.Tenant, token);
+                        AnevraWelcomeInvitationMigrationGuard.ValidatePending(pending, canonical, target.Tenant.Database.GetMigrations().ToArray());
+                        AnevraWelcomeInvitationMigrationGuard.ValidateSchemaTableNames(await ReadWelcomeInvitationTablesAsync(target.Tenant, token));
+                        AnevraWelcomeInvitationMigrationGuard.ValidateRecoveryWindow(DateTimeOffset.UtcNow);
+                        await AnevraRecoveryWriteIsolation.VerifyAsync(target.Tenant, heldLock, token);
+                        Console.WriteLine("ANEVRA01 SEPTEMBER RECOVERY BASELINE OK");
+                    }
+                    await AnevraWelcomeInvitationMigrationExecutor.ExecuteToTargetAsync(target.Tenant, AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[^1], token);
+                    if (recovery is not null)
+                    {
+                        recovery.ValidateCompletedHistory((await target.Tenant.Database.GetAppliedMigrationsAsync(token)).ToArray(), welcomeApplied: true);
+                        var tables = await ReadWelcomeInvitationTablesAsync(target.Tenant, token);
+                        if (!tables.Contains("WelcomeInvitationBatches", StringComparer.OrdinalIgnoreCase)
+                            || !tables.Contains("WelcomeInvitationAttempts", StringComparer.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("ANEVRA01 recovery did not create both Welcome Invitation tables.");
+                    }
+                },
+                args.CancellationToken);
+            if (recovery is null)
+                await ReportAsync($"tenant {args.TenantCode} after", target.Tenant, args.CancellationToken);
+            Console.WriteLine("ANEVRA01 WELCOME INVITATION TENANT-ONLY MIGRATE OK: catalog untouched; exact two-migration chain applied.");
+        }
+    }
+
+    private static void ValidateAnevraIsolationConnections(Target target)
+    {
+        foreach (var db in new DbContext[] { target.Catalog, target.Tenant })
+        {
+            var connection = db.Database.GetDbConnection().ConnectionString;
+            AnevraSeptemberRecovery.ValidateConnection(connection);
+            AnevraRecoveryWriteIsolation.ValidateConnection(connection);
+        }
+    }
+
     private static void ValidateLocalDevelopmentRecoveryEvidence(IConfiguration config, Arguments args, Target target,
         string actualServerUuid, IReadOnlyList<string> pending)
     {
@@ -585,6 +797,26 @@ internal static class MigrationHost
         finally { if (openedHere) await connection.CloseAsync(); }
     }
 
+    internal static async Task<IReadOnlyList<string>> ReadWelcomeInvitationTablesAsync(HrmsDbContext tenant, CancellationToken token, bool requireOpenConnection = false)
+    {
+        var connection = tenant.Database.GetDbConnection();
+        var openedHere = connection.State != System.Data.ConnectionState.Open;
+        if (openedHere && requireOpenConnection)
+            throw new InvalidOperationException("ANEVRA01 table validation requires the original open maintenance connection.");
+        if (openedHere) await connection.OpenAsync(token);
+        try
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) IN ('tenants', 'employees', 'users', 'welcomeinvitationbatches', 'welcomeinvitationattempts')";
+            var tables = new List<string>();
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+                tables.Add(reader.GetString(0));
+            return tables;
+        }
+        finally { if (openedHere) await connection.CloseAsync(); }
+    }
+
     private static void EnsureTenantDatabase(DbContext tenant, string expected)
     {
         var actual = tenant.Database.GetDbConnection().Database;
@@ -612,6 +844,49 @@ internal static class MigrationHost
         {
             if (openedHere) await connection.CloseAsync();
         }
+    }
+
+    private static Task VerifyAnevraTenantHostAsync(HrmsCatalogDbContext catalog, Guid tenantId, CancellationToken token)
+        => VerifyAnevraTenantHostAsync(catalog.Database.GetDbConnection(), tenantId, qualifiedRecoveryCatalog: false, token);
+
+    internal static async Task VerifyAnevraTenantHostAsync(DbConnection connection, Guid tenantId, bool qualifiedRecoveryCatalog, CancellationToken token)
+    {
+        var openedHere = connection.State != System.Data.ConnectionState.Open;
+        if (openedHere && qualifiedRecoveryCatalog)
+            throw new InvalidOperationException("The ANEVRA01 maintenance session must already be open to read the catalog.");
+        if (openedHere) await connection.OpenAsync(token);
+        try
+        {
+            await using var command = connection.CreateCommand();
+            var table = qualifiedRecoveryCatalog ? "`hrms_catalog_anevra01_recovery`.`Tenants`" : "Tenants";
+            command.CommandText = $"SELECT Id, TenantCode, Host, ShardKey, Status, DatabaseProvider FROM {table} WHERE Id = @id OR TenantCode = @code OR Host = @host";
+            var idParameter = command.CreateParameter();
+            idParameter.ParameterName = "@id";
+            idParameter.Value = tenantId;
+            command.Parameters.Add(idParameter);
+            var codeParameter = command.CreateParameter();
+            codeParameter.ParameterName = "@code";
+            codeParameter.Value = AnevraWelcomeInvitationMigrationPlan.TenantCode;
+            command.Parameters.Add(codeParameter);
+            var hostParameter = command.CreateParameter();
+            hostParameter.ParameterName = "@host";
+            hostParameter.Value = AnevraWelcomeInvitationMigrationPlan.TenantHost;
+            command.Parameters.Add(hostParameter);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token))
+                throw new InvalidOperationException("Catalog route for ANEVRA01 was not found.");
+            var actualId = Guid.Parse(Convert.ToString(reader.GetValue(0)) ?? "");
+            var actualCode = reader.GetString(1);
+            var actualHost = reader.GetString(2);
+            var actualShard = reader.GetString(3);
+            var actualStatus = Convert.ToInt32(reader.GetValue(4));
+            var actualProvider = Convert.ToString(reader.GetValue(5)) ?? "";
+            if (await reader.ReadAsync(token))
+                throw new InvalidOperationException("Catalog route for ANEVRA01 is ambiguous.");
+            AnevraWelcomeInvitationMigrationGuard.ValidateCatalogRoute(
+                actualId, actualCode, actualHost, actualShard, actualStatus, actualProvider);
+        }
+        finally { if (openedHere) await connection.CloseAsync(); }
     }
 
     private static async Task MigrateEmployeeImportTenantOnlyAsync(IConfiguration config, Arguments args)
@@ -855,7 +1130,7 @@ internal static class MigrationHost
         Console.WriteLine($"catalog pending={pending.Count}; migration-ids={string.Join(", ", pending)}");
     }
 
-    private static async Task<Target> OpenTargetAsync(IConfiguration config, Arguments args)
+    private static async Task<Target> OpenTargetAsync(IConfiguration config, Arguments args, bool anevraSeptemberRecovery = false)
     {
         var allowedCatalogs = config.GetSection("MigrationHost:AllowedCatalogs").Get<string[]>() ?? [];
         var allowedTenants = config.GetSection("MigrationHost:AllowedTenants").Get<string[]>() ?? [];
@@ -883,6 +1158,20 @@ internal static class MigrationHost
         {
             catalogOptions.UseMySQL(catalogConnection, x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlCatalogMigrations"));
             tenantOptions.UseMySQL(tenantConnection, x => x.MigrationsAssembly("HRMS.Infrastructure.MySqlMigrations"));
+            if (anevraSeptemberRecovery)
+            {
+                AnevraSeptemberRecovery.ValidateConnection(catalogConnection);
+                AnevraSeptemberRecovery.ValidateConnection(tenantConnection);
+                var catalogTarget = new MySqlConnectionStringBuilder(catalogConnection);
+                var tenantTarget = new MySqlConnectionStringBuilder(tenantConnection);
+                if (catalogTarget.Port != 54198 || tenantTarget.Port != 54198
+                    || catalogTarget.Database != AnevraWelcomeInvitationMigrationGuard.RecoveryCatalog
+                    || tenantTarget.Database != AnevraWelcomeInvitationMigrationPlan.Database)
+                    throw new InvalidOperationException("Configured MySQL databases or ports differ from the approved ANEVRA01 recovery target.");
+                tenantOptions.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IMigrationsAssembly, AnevraSeptemberRecovery.RecoveryMigrationsAssembly>();
+                if (args.AnevraSingleSessionMaintenance)
+                    AnevraSingleSessionMaintenance.Configure(tenantOptions);
+            }
         }
         else
         {
@@ -966,7 +1255,7 @@ internal static class MigrationHost
     }
 
     private static DatabaseProviderType ParseProvider(string value) => Enum.TryParse<DatabaseProviderType>(value, true, out var provider) ? provider : throw new ArgumentException($"Unsupported provider '{value}'.");
-    private static void PrintUsage() => Console.WriteLine("hrms-migration-host validate|migrate --catalog NAME --tenant-id GUID --tenant-code CODE --shard KEY --provider MySql|SqlServer [--approved-migrations ID,...]\n  migrate additionally requires --confirm --backup-verified --restore-ready\n  migrate --tenant-only [--tenant-plan employee-import-web1|employee-code-audit-web1|employee-import-recovery-audit-web1|employee-import-schema-web1|employee-import-schema-web1-dev] additionally requires --database NAME and plan-specific approval, backup and isolated-restore evidence\n  employee-import-schema-web1-dev additionally requires --environment Development --dev-local --confirm --backup-path PATH --backup-sha256 SHA256 and registered LocalDevelopment settings\n  hrms-migration-host catalog-preflight|catalog-migrate --catalog NAME --provider MySql|SqlServer --environment ENV --approved-migrations ID,...\n  catalog-migrate additionally requires --confirm --backup-verified --backup-encrypted --retention-approved --restore-ready --isolated-restore-tested --approval APPROVAL-ID\n  verify-release --publish-dir DIR");
+    private static void PrintUsage() => Console.WriteLine("hrms-migration-host validate|migrate --catalog NAME --tenant-id GUID --tenant-code CODE --shard KEY --provider MySql|SqlServer [--approved-migrations ID,...]\n  migrate additionally requires --confirm --backup-verified --restore-ready\n  migrate --tenant-only [--tenant-plan employee-import-web1|employee-code-audit-web1|employee-import-recovery-audit-web1|employee-import-schema-web1|employee-import-schema-web1-dev|welcome-invitation-anevra01] additionally requires --database NAME and plan-specific approval, backup and isolated-restore evidence\n  employee-import-schema-web1-dev additionally requires --environment Development --dev-local --confirm --backup-path PATH --backup-sha256 SHA256 and registered LocalDevelopment settings\n  hrms-migration-host catalog-preflight|catalog-migrate --catalog NAME --provider MySql|SqlServer --environment ENV --approved-migrations ID,...\n  catalog-migrate additionally requires --confirm --backup-verified --backup-encrypted --retention-approved --restore-ready --isolated-restore-tested --approval APPROVAL-ID\n  verify-release --publish-dir DIR");
 
     private sealed record Target(HrmsCatalogDbContext Catalog, HrmsDbContext Tenant, DatabaseProviderType Provider);
 }
@@ -1002,10 +1291,13 @@ internal sealed class Arguments
     public bool LocalDevelopmentPolicy => Has("local-development-policy"); public string? LocalEvidencePath => Get("local-evidence"); public string? LocalPolicyApproval => Get("local-policy-approval");
     public string? Operator => Get("operator");
     public string? ExpectedEndpointHost => Get("expected-endpoint-host"); public string? ExpectedEndpointPort => Get("expected-endpoint-port"); public string? ExpectedServerHostname => Get("expected-server-hostname"); public string? ExpectedServerUuid => Get("expected-server-uuid");
+    public string? AnevraRecoveryRehearsal => Get("anevra-recovery-rehearsal");
+    public bool VerifyAnevraWriteIsolation => Has("verify-anevra-write-isolation");
+    public bool AnevraSingleSessionMaintenance => Has("anevra-single-session-maintenance");
     public IReadOnlySet<string> ApprovedMigrations => new HashSet<string>((Get("approved-migrations") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
     public IReadOnlyList<string> ApprovedMigrationOrder => Array.AsReadOnly((Get("approved-migrations") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
     public CancellationToken CancellationToken => CancellationToken.None;
-    public static Arguments Parse(string[] args) { var result = new Arguments { Command = args.FirstOrDefault()?.ToLowerInvariant() ?? "help" }; for (var i = 1; i < args.Length; i++) { var key = args[i].TrimStart('-'); if (key is "confirm" or "backup-verified" or "backup-encrypted" or "retention-approved" or "restore-ready" or "isolated-restore-tested" or "maintenance-window" or "workers-paused" or "tenant-only" or "local-development-policy" or "dev-local") result._values[key] = "true"; else if (i + 1 < args.Length) result._values[key] = args[++i]; } return result; }
+    public static Arguments Parse(string[] args) { var result = new Arguments { Command = args.FirstOrDefault()?.ToLowerInvariant() ?? "help" }; for (var i = 1; i < args.Length; i++) { var key = args[i].TrimStart('-'); if (key is "confirm" or "backup-verified" or "backup-encrypted" or "retention-approved" or "restore-ready" or "isolated-restore-tested" or "maintenance-window" or "workers-paused" or "tenant-only" or "local-development-policy" or "dev-local" or "verify-anevra-write-isolation" or "anevra-single-session-maintenance") result._values[key] = "true"; else if (i + 1 < args.Length) result._values[key] = args[++i]; } return result; }
     private string Required(string key) => Get(key) ?? throw new ArgumentException($"--{key} is required."); private string? Get(string key) => _values.TryGetValue(key, out var value) ? value : null; private bool Has(string key) => _values.ContainsKey(key);
 }
 
@@ -1028,14 +1320,16 @@ internal static class TenantOnlyMigrationExecutor
 
 internal static class MigrationLock
 {
+    public static string ResourceName(string name) => "hrms-migration:" + name;
+
     public static async Task<IAsyncDisposable> AcquireAsync(DbContext db, string name, CancellationToken token)
     {
         var connection = db.Database.GetDbConnection(); await connection.OpenAsync(token); var command = connection.CreateCommand();
         if (db.Database.IsMySql()) { command.CommandText = "SELECT GET_LOCK(@name, 60)"; } else { command.CommandText = "DECLARE @result int; EXEC @result = sp_getapplock @Resource=@name, @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=60000; SELECT @result;"; }
-        var parameter = command.CreateParameter(); parameter.ParameterName = "@name"; parameter.Value = "hrms-migration:" + name; command.Parameters.Add(parameter);
+        var parameter = command.CreateParameter(); parameter.ParameterName = "@name"; parameter.Value = ResourceName(name); command.Parameters.Add(parameter);
         var result = Convert.ToInt32(await command.ExecuteScalarAsync(token)); if (result != 1 && !(db.Database.IsSqlServer() && result >= 0)) throw new InvalidOperationException($"Could not acquire migration lock '{name}'.");
         return new Releaser(connection, db.Database.IsMySql(), name);
     }
     private sealed class Releaser(DbConnection connection, bool mysql, string name) : IAsyncDisposable
-    { public async ValueTask DisposeAsync() { await using var command = connection.CreateCommand(); command.CommandText = mysql ? "SELECT RELEASE_LOCK(@name)" : "EXEC sp_releaseapplock @Resource=@name, @LockOwner='Session'"; var p = command.CreateParameter(); p.ParameterName = "@name"; p.Value = "hrms-migration:" + name; command.Parameters.Add(p); await command.ExecuteNonQueryAsync(); await connection.CloseAsync(); await connection.DisposeAsync(); } }
+    { public async ValueTask DisposeAsync() { await using var command = connection.CreateCommand(); command.CommandText = mysql ? "SELECT RELEASE_LOCK(@name)" : "EXEC sp_releaseapplock @Resource=@name, @LockOwner='Session'"; var p = command.CreateParameter(); p.ParameterName = "@name"; p.Value = ResourceName(name); command.Parameters.Add(p); await command.ExecuteNonQueryAsync(); await connection.CloseAsync(); await connection.DisposeAsync(); } }
 }

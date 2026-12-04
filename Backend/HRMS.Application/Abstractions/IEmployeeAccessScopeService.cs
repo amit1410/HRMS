@@ -8,5 +8,7 @@ public interface IEmployeeAccessScopeService
 {
     Task<Expression<Func<Employee, bool>>> BuildPredicateAsync(DateOnly effectiveDate, CancellationToken cancellationToken = default);
     Task<Expression<Func<Employee, bool>>> BuildRoleScopePredicateAsync(DateOnly effectiveDate, CancellationToken cancellationToken = default);
+    Task<Expression<Func<Employee, bool>>> BuildLeaveApprovalRoleScopePredicateAsync(DateOnly effectiveDate, CancellationToken cancellationToken = default) =>
+        Task.FromResult<Expression<Func<Employee, bool>>>(_ => false);
     Task<bool> CanAccessEmployeeAsync(Guid employeeId, DateOnly effectiveDate, CancellationToken cancellationToken = default);
 }

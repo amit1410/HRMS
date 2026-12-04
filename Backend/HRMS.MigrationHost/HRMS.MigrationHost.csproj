@@ -9,6 +9,7 @@
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
       <_Parameter1>HRMS.Tests</_Parameter1>
     </AssemblyAttribute>
+    <InternalsVisibleTo Include="AnevraCutoverRehearsal" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\HRMS.Infrastructure\HRMS.Infrastructure.csproj" />

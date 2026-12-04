@@ -5,6 +5,7 @@ using HRMS.Application.Abstractions;
 using HRMS.Application.Security;
 using HRMS.Domain.Authorization;
 using HRMS.Domain.Enums;
+using HRMS.Infrastructure.Persistence.Seed;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -61,6 +62,24 @@ public sealed class WelcomeInvitationAuthorizationTests
     }
 
     [Fact]
+    public async Task Send_requires_explicit_permission_and_the_matching_tenant()
+    {
+        const string sendPermission = Permissions.WelcomeInvitation.Send;
+        var viewer = User(TenantA, Permissions.WelcomeInvitation.View, RoleNames.HRAdmin);
+        var sender = new ClaimsPrincipal(new ClaimsIdentity(
+            new[] { new Claim(HrmsClaimTypes.TenantId, TenantA.ToString()), new Claim(HrmsClaimTypes.Role, RoleNames.HRAdmin) }
+                .Concat(SeedData.RolePermissionMap[RoleNames.HRAdmin].Select(permission => new Claim(HrmsClaimTypes.Permission, permission))),
+            "test"));
+
+        Assert.False((await AuthorizeAsync(viewer, TenantA, sendPermission)).Succeeded);
+        Assert.False((await AuthorizeAsync(sender, TenantB, sendPermission)).Succeeded);
+        Assert.True((await AuthorizeAsync(sender, TenantA, sendPermission)).Succeeded);
+        var attribute = typeof(WelcomeInvitationsController).GetMethod(nameof(WelcomeInvitationsController.Send))!
+            .GetCustomAttributes(typeof(HasPermissionAttribute), inherit: true).Cast<HasPermissionAttribute>().Single();
+        Assert.Equal(sendPermission, attribute.Policy);
+    }
+
+    [Fact]
     public void Every_invitation_endpoint_declares_its_required_permission()
     {
         var methods = typeof(WelcomeInvitationsController).GetMethods()
@@ -85,7 +104,8 @@ public sealed class WelcomeInvitationAuthorizationTests
         return new ClaimsPrincipal(new ClaimsIdentity(claims, "test"));
     }
 
-    private static async Task<AuthorizationResult> AuthorizeAsync(ClaimsPrincipal user, Guid resolvedTenantId)
+    private static async Task<AuthorizationResult> AuthorizeAsync(
+        ClaimsPrincipal user, Guid resolvedTenantId, string permission = Permissions.WelcomeInvitation.View)
     {
         var shard = new TestShardContext(new ShardDescriptor(
             resolvedTenantId,
@@ -101,18 +121,18 @@ public sealed class WelcomeInvitationAuthorizationTests
         services.AddSingleton<Microsoft.Extensions.Logging.ILogger<TenantMatchesShardHandler>>(
             NullLogger<TenantMatchesShardHandler>.Instance);
         services.AddAuthorization(options => options.AddPolicy(
-            Permissions.WelcomeInvitation.View,
+            permission,
             new AuthorizationPolicyBuilder()
                 .RequireAuthenticatedUser()
                 .RequireClaim(HrmsClaimTypes.TenantId)
-                .RequireClaim(HrmsClaimTypes.Permission, Permissions.WelcomeInvitation.View)
+                .RequireClaim(HrmsClaimTypes.Permission, permission)
                 .AddRequirements(new TenantMatchesShardRequirement())
                 .Build()));
         services.AddSingleton<IAuthorizationHandler, TenantMatchesShardHandler>();
 
         await using var provider = services.BuildServiceProvider();
         var authorization = provider.GetRequiredService<IAuthorizationService>();
-        return await authorization.AuthorizeAsync(user, null, Permissions.WelcomeInvitation.View);
+        return await authorization.AuthorizeAsync(user, null, permission);
     }
 
     private sealed class TestShardContext(ShardDescriptor current) : IShardContext

@@ -15,6 +15,8 @@ public class LoginRequest
     /// <summary>Legacy request name retained for existing API clients during the transition.</summary>
     public string? Email { get; set; }
 
+    public bool AdminSignIn { get; set; }
+
     public string Password { get; set; } = string.Empty;
 
     public string EffectiveIdentifier => Identifier ?? Email ?? string.Empty;

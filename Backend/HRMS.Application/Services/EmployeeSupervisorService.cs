@@ -5,6 +5,7 @@ using HRMS.Domain.Entities;
 using HRMS.Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HRMS.Application.Services;
 
@@ -17,17 +18,21 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
     private readonly ITenantContext _tenantContext;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<EmployeeSupervisorService> _logger;
+    private readonly IManagerRoleProvisioningService _managerRoleProvisioning;
 
     public EmployeeSupervisorService(
         IHrmsDbContext db,
         ITenantContext tenantContext,
         ILogger<EmployeeSupervisorService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IManagerRoleProvisioningService? managerRoleProvisioning = null)
     {
         _db = db;
         _tenantContext = tenantContext;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
+        _managerRoleProvisioning = managerRoleProvisioning ??
+            new ManagerRoleProvisioningService(db, NullLogger<ManagerRoleProvisioningService>.Instance, _timeProvider);
     }
 
     public async Task<Result<EmployeeSupervisorDto>> GetAsync(Guid employeeId, CancellationToken cancellationToken = default)
@@ -83,10 +88,20 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
             .ResolveAsync(employeeId, asOfDate, cancellationToken);
         if (resolution.Succeeded && resolution.Value is not null)
         {
+            var manager = resolution.Value;
+            if (manager.Status is EmployeeManagerResolutionStatus.Resolved or EmployeeManagerResolutionStatus.NoAssignedManager)
+            {
+                supervisor = supervisor with
+                {
+                    L1ManagerId = manager.ManagerId,
+                    L1ManagerCode = manager.ManagerEmployeeCode,
+                    L1ManagerName = manager.ManagerFullName
+                };
+            }
             supervisor = supervisor with
             {
-                L1ResolutionStatus = resolution.Value.Status.ToString(),
-                L1ResolutionMessage = resolution.Value.Message
+                L1ResolutionStatus = manager.Status.ToString(),
+                L1ResolutionMessage = manager.Message
             };
         }
 
@@ -128,17 +143,30 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
         }
 
         var businessDate = BusinessDateToday();
-        var effectiveManagerId = updateL1 ? await _db.EmployeeEmploymentHistory
+        await using var transaction = updateL1 && _db.CurrentTransaction is null
+            ? await _db.BeginTransactionAsync(cancellationToken)
+            : null;
+        var effectiveEmployment = updateL1 ? await _db.EmployeeEmploymentHistory
             .Where(h => h.EmployeeId == employeeId && h.TenantId == tenantId && !h.IsSuperseded &&
                         h.EffectiveFrom <= businessDate && (h.EffectiveTo == null || h.EffectiveTo >= businessDate))
-            .OrderByDescending(h => h.EffectiveFrom)
-            .ThenByDescending(h => h.RevisionNumber)
-            .Select(h => h.ManagerId)
-            .FirstOrDefaultAsync(cancellationToken) : null;
-        if (effectiveManagerId is Guid currentManagerId && request.L1ManagerId != currentManagerId)
+            .Take(2).ToListAsync(cancellationToken) : [];
+        if (effectiveEmployment.Count > 1)
+            return Result<EmployeeSupervisorDto>.Conflict("Overlapping employment records must be reconciled before updating Supervisor 1.");
+
+        var currentEmployment = effectiveEmployment.SingleOrDefault();
+        if (currentEmployment?.ManagerId is Guid currentManagerId && request.L1ManagerId != currentManagerId)
         {
             return Result<EmployeeSupervisorDto>.Invalid(
                 "l1ManagerId", "L1 supervisor must match the effective employment manager.");
+        }
+        if (updateL1 && request.L1ManagerId is Guid proposedManagerId)
+        {
+            if (currentEmployment is null)
+                return Result<EmployeeSupervisorDto>.Invalid("l1ManagerId", "Create an effective employment record before assigning Supervisor 1.");
+
+            if (currentEmployment.ManagerId != proposedManagerId && await new EmployeeManagerResolver(_db, _tenantContext, _timeProvider)
+                    .WouldCreateCycleAsync(employeeId, proposedManagerId, businessDate, cancellationToken))
+                return Result<EmployeeSupervisorDto>.Invalid("l1ManagerId", "This assignment would create a reporting cycle.");
         }
 
         var existing = await _db.EmployeeSupervisors
@@ -217,8 +245,15 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
         }
 
         if (updateL1)
-            await SynchronizeL1Async(employeeId, tenantId, request, cancellationToken);
+            await SynchronizeL1Async(employeeId, tenantId, currentEmployment, request, cancellationToken);
         await _db.SaveChangesAsync(cancellationToken);
+        if (updateL1 && request.L1ManagerId is Guid managerId)
+        {
+            await _managerRoleProvisioning.EnsureForManagerEmployeeAsync(tenantId, managerId, cancellationToken);
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        if (transaction is not null)
+            await transaction.CommitAsync(cancellationToken);
 
         _logger.LogInformation("Upserted supervisor for employee {EmployeeId} in tenant {TenantId}.", employeeId, tenantId);
 
@@ -309,26 +344,50 @@ public class EmployeeSupervisorService : IEmployeeSupervisorService
     }
 
     private async Task SynchronizeL1Async(
-        Guid employeeId, Guid tenantId, EmployeeSupervisorRequest request, CancellationToken cancellationToken)
+        Guid employeeId, Guid tenantId, EmployeeEmploymentHistory? current,
+        EmployeeSupervisorRequest request, CancellationToken cancellationToken)
     {
         var employee = await _db.Employees.FirstAsync(e => e.Id == employeeId && e.TenantId == tenantId, cancellationToken);
         employee.ReportingManagerId = request.L1ManagerId;
 
-        var businessDate = BusinessDateToday();
-        var current = await _db.EmployeeEmploymentHistory
-            .Where(h => h.EmployeeId == employeeId && h.TenantId == tenantId && !h.IsSuperseded &&
-                        h.EffectiveFrom <= businessDate && (h.EffectiveTo == null || h.EffectiveTo >= businessDate))
-            .OrderByDescending(h => h.EffectiveFrom)
-            .ThenByDescending(h => h.RevisionNumber)
-            .FirstOrDefaultAsync(cancellationToken);
+        if (current is null || current.ManagerId == request.L1ManagerId)
+            return;
 
-        if (current is not null)
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var today = DateOnly.FromDateTime(now);
+        var revision = await _db.EmployeeEmploymentHistory
+            .Where(h => h.TenantId == tenantId && h.EmployeeId == employeeId && h.EffectiveFrom == today)
+            .MaxAsync(h => (int?)h.RevisionNumber, cancellationToken) ?? 0;
+        var change = new EmployeeEmploymentHistory
         {
-            current.ManagerId = request.L1ManagerId;
-            current.ManagerCode = request.L1ManagerCode;
-            current.ManagerName = request.L1ManagerName;
-            current.ModifiedDate = DateTime.UtcNow;
+            Id = Guid.NewGuid(), TenantId = tenantId, EmployeeId = employeeId,
+            EffectiveFrom = today, EffectiveTo = current.EffectiveTo, RevisionNumber = revision + 1,
+            HoldingCompanyId = current.HoldingCompanyId, LobId = current.LobId,
+            OrganisationId = current.OrganisationId, DepartmentId = current.DepartmentId,
+            SubDepartmentId = current.SubDepartmentId, SectionId = current.SectionId,
+            SubSectionId = current.SubSectionId, FunctionId = current.FunctionId, SubFunctionId = current.SubFunctionId,
+            GradeId = current.GradeId, DesignationId = current.DesignationId, EmployeeTypeId = current.EmployeeTypeId,
+            CountryLocationId = current.CountryLocationId, WorkLocationId = current.WorkLocationId,
+            CostCenterId = current.CostCenterId, BusinessRole = current.BusinessRole,
+            GradeLevel = current.GradeLevel, CareerGroup = current.CareerGroup,
+            EmploymentType = current.EmploymentType, EmploymentStatus = current.EmploymentStatus,
+            DesignationName = current.DesignationName, DepartmentName = current.DepartmentName,
+            ManagerId = request.L1ManagerId, ManagerCode = request.L1ManagerCode, ManagerName = request.L1ManagerName,
+            ChangeReason = EmploymentChangeReason.ManagerChange, ChangeReasonDescription = "Supervisor 1 assignment",
+            CreatedBy = _tenantContext.UserId?.ToString(), CreatedDate = now
+        };
+
+        if (current.EffectiveFrom == today)
+        {
+            current.IsSuperseded = true;
+            current.SupersededAtUtc = now;
         }
+        else
+        {
+            current.EffectiveTo = today.AddDays(-1);
+        }
+        current.ModifiedDate = now;
+        _db.EmployeeEmploymentHistory.Add(change);
     }
 
     private DateOnly BusinessDateToday() =>

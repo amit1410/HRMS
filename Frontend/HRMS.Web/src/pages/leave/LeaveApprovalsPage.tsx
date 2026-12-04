@@ -8,6 +8,8 @@ import { Notice } from '../../components/Notice.tsx'
 import { PageHeader } from '../../components/PageHeader.tsx'
 import { Spinner } from '../../components/Spinner.tsx'
 import { useApiQuery } from '../../hooks/useApiQuery.ts'
+import { decideWorkflowStep, getWorkflowApproval, listWorkflowApprovals } from '../../api/leaveWorkflows.ts'
+import { LeaveWorkflowTimeline } from './LeaveWorkflowTimeline.tsx'
 
 const statusLabels: Record<LeaveRequestStatus, string> = {
   PendingApproval: 'Pending Approval',
@@ -20,7 +22,9 @@ const statusLabels: Record<LeaveRequestStatus, string> = {
 export function LeaveApprovalsPage() {
   const [page, setPage] = useState(1)
   const location = useLocation()
-  const query = useApiQuery(() => listLeaveApprovals(page, 25), [page])
+  const { can, user } = useAuth()
+  const hasLegacyAccess = can('Leave.Approve')
+  const query = useApiQuery(() => hasLegacyAccess ? listLeaveApprovals(page, 25) : listWorkflowApprovals(page, 25), [page, hasLegacyAccess])
   const message = (location.state as { message?: string } | null)?.message
 
   if (query.isLoading) return <div className="leave-admin-page"><p className="state-block"><Spinner label="Loading Leave Approvals" /></p></div>
@@ -29,7 +33,8 @@ export function LeaveApprovalsPage() {
   const data = query.data
   const items = data?.items ?? []
   return <div className="leave-admin-page">
-    <PageHeader title="Leave Approvals" subtitle="Pending leave requests assigned to you" />
+    <PageHeader title="Leave Approvals" subtitle="Pending leave requests assigned to you"
+      actions={user?.roles.includes('SuperAdmin') && <Link className="button button-secondary" to="/leave-management/approval-admin">Super Admin actions</Link>} />
     {message && <Notice tone="success">{message}</Notice>}
     {items.length === 0 ? <Card><p className="muted">No pending leave requests require your approval.</p></Card> : <ApprovalTable items={items} />}
     {data && data.totalPages > 1 && <Paging page={data.page} totalPages={data.totalPages} hasPreviousPage={data.hasPreviousPage} hasNextPage={data.hasNextPage} onPageChange={setPage} />}
@@ -48,24 +53,35 @@ export function LeaveApprovalDetailPage() {
   const { requestId = '' } = useParams()
   const navigate = useNavigate()
   const { can } = useAuth()
-  const query = useApiQuery(() => getLeaveApproval(requestId), [requestId])
+  const hasLegacyAccess = can('Leave.Approve')
+  const query = useApiQuery(() => hasLegacyAccess ? getLeaveApproval(requestId) : getWorkflowApproval(requestId), [requestId, hasLegacyAccess])
   const [action, setAction] = useState<'approve' | 'reject' | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [reason, setReason] = useState('')
   const actionBusyRef = useRef(false)
 
   if (query.isLoading) return <div className="leave-admin-page"><p className="state-block"><Spinner label="Loading Leave Approval" /></p></div>
   if (query.error || !query.data) return <div className="leave-admin-page"><PageHeader title="Leave Approval" /><Notice tone="error">{approvalErrorMessage(query.error)}</Notice><Link className="button button-secondary" to="/leave-management/approvals">Back to Approvals</Link></div>
 
   const detail = query.data
-  const actionable = detail.status === 'PendingApproval' && can('Leave.Approve')
+  const activeStep = detail.approvalSteps?.find(step => step.status === 'Active')
+  const actionable = detail.status === 'PendingApproval' && (activeStep != null || hasLegacyAccess && !detail.approvalSteps?.length)
   async function transition(kind: 'approve' | 'reject') {
+    if (activeStep && kind === 'reject' && !reason.trim()) {
+      setActionError('Enter a rejection reason.')
+      return
+    }
     if (actionBusyRef.current || action !== null || !window.confirm(kind === 'approve' ? 'Approve this leave request?' : 'Reject this leave request?')) return
     actionBusyRef.current = true
     setAction(kind)
     setActionError(null)
     try {
-      await (kind === 'approve' ? approveLeaveRequest(requestId) : rejectLeaveRequest(requestId))
-      navigate('/leave-management/approvals', { replace: true, state: { message: kind === 'approve' ? 'Leave request approved successfully.' : 'Leave request rejected successfully.' } })
+      const result = activeStep
+        ? await decideWorkflowStep(requestId, activeStep.id, kind, reason.trim())
+        : await (kind === 'approve' ? approveLeaveRequest(requestId) : rejectLeaveRequest(requestId))
+      const message = result.status === 'PendingApproval' ? 'Approval recorded. The request moved to the next workflow step.'
+        : kind === 'approve' ? 'Leave request approved successfully.' : 'Leave request rejected successfully.'
+      navigate('/leave-management/approvals', { replace: true, state: { message } })
     } catch (error) {
       setActionError(transitionErrorMessage(error))
       if (error instanceof ApiError && error.status === 409) query.refetch()
@@ -78,10 +94,12 @@ export function LeaveApprovalDetailPage() {
   return <div className="leave-admin-page">
     <PageHeader title="Leave Approval Details" actions={<Link className="button button-secondary" to="/leave-management/approvals">Back to Approvals</Link>} />
     {actionError && <Notice tone="error">{actionError}</Notice>}
+    <LeaveWorkflowTimeline steps={detail.approvalSteps} />
     <Card title="Employee"><dl className="detail-list"><div><dt>Name</dt><dd>{detail.employeeName}</dd></div><div><dt>Employee Code</dt><dd>{detail.employeeCode}</dd></div></dl></Card>
     <Card title={detail.leaveTypeName}><dl className="detail-list"><div><dt>Status</dt><dd>{statusLabels[detail.status]}</dd></div><div><dt>From</dt><dd>{detail.startDate}</dd></div><div><dt>To</dt><dd>{detail.endDate}</dd></div><div><dt>Requested Quantity</dt><dd>{detail.requestedQuantity}</dd></div><div><dt>Chargeable Quantity</dt><dd>{detail.chargeableQuantity}</dd></div><div><dt>Submitted</dt><dd>{formatDateTime(detail.submittedAtUtc)}</dd></div><div><dt>Leave Period</dt><dd>{detail.leavePeriodName} ({detail.leavePeriodCode})</dd></div></dl></Card>
     <Card title="Request Days"><div className="table-wrap"><table className="data-table"><caption className="sr-only">Request Days</caption><thead><tr><th>Date</th><th>Requested</th><th>Chargeable</th><th>Classification</th><th>Reason</th></tr></thead><tbody>{detail.requestDays.map(day => <tr key={day.date}><td>{day.date}</td><td>{day.requestedQuantity}</td><td>{day.chargeableQuantity}</td><td>{day.dayClassification ?? '—'}</td><td>{day.calculationReason ?? '—'}</td></tr>)}</tbody></table></div></Card>
     <Card title="History"><ul>{detail.events.map((event, index) => <li key={`${event.occurredAtUtc}-${index}`}>{event.eventType} — {formatDateTime(event.occurredAtUtc)}</li>)}</ul></Card>
+    {actionable && activeStep && <label className="field">Decision reason (required to reject)<textarea className="input" value={reason} onChange={event => setReason(event.target.value)} maxLength={500} /></label>}
     {actionable && <div className="page-actions"><button type="button" className="button button-primary" disabled={action !== null} onClick={() => void transition('approve')}>{action === 'approve' ? 'Approving…' : 'Approve'}</button><button type="button" className="button button-secondary" disabled={action !== null} onClick={() => void transition('reject')}>{action === 'reject' ? 'Rejecting…' : 'Reject'}</button></div>}
   </div>
 }

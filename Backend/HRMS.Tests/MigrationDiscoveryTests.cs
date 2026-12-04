@@ -107,7 +107,12 @@ public sealed class MigrationDiscoveryTests(ITestOutputHelper output)
         Assert.Contains("20260915100000_EnhanceUserRoleAssignments", migrations);
         Assert.Contains("20261028043743_AddEmployeeImportPersistence", migrations);
         Assert.Contains("20261028052420_AddEmployeeImportClaimLease", migrations);
-        Assert.Equal(97, migrations.Length);
+        Assert.Contains("20261202223700_AddLeaveApplicabilitySelectionGroups", migrations);
+        Assert.Contains("20261203160936_AddLeaveApprovalWorkflow", migrations);
+        Assert.Contains("20261204033115_AddFlexibleLeaveApprovers", migrations);
+        Assert.Contains("20261204090000_AddLeaveWorkflowApplicability", migrations);
+        Assert.Contains("20261204163000_EmployeeOfficialEmailKey", migrations);
+        Assert.Equal(102, migrations.Length);
         Assert.Equal(migrations.Length, migrations.Distinct(StringComparer.Ordinal).Count());
         Assert.True(
             Array.IndexOf(migrations, "20260907182803_AddUserInvitations")

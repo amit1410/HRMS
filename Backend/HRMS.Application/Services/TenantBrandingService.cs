@@ -52,9 +52,12 @@ public class TenantBrandingService : ITenantBrandingService
     private readonly IHrmsCatalogDbContext _db;
     private readonly IShardContext _shardContext;
 
-    public TenantBrandingService(IHrmsCatalogDbContext db, IShardContext shardContext)
+    private readonly Func<IHrmsDbContext>? _tenantDatabase;
+
+    public TenantBrandingService(IHrmsCatalogDbContext db, IShardContext shardContext, Func<IHrmsDbContext>? tenantDatabase = null)
     {
         _db = db;
+        _tenantDatabase = tenantDatabase;
         _shardContext = shardContext;
     }
 
@@ -115,12 +118,34 @@ public class TenantBrandingService : ITenantBrandingService
     public async Task<Result<TenantLoginIdentifierMode>> SetLoginIdentifierModeAsync(TenantLoginIdentifierMode mode, CancellationToken cancellationToken = default)
     {
         if (!Enum.IsDefined(mode)) return Result<TenantLoginIdentifierMode>.Invalid("loginIdentifierMode", "Choose a supported login identifier mode.");
+        var shard = _tenantDatabase?.Invoke();
+        await using var transaction = shard is null ? null : await shard.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+        if (shard is not null && _shardContext.Current is { } descriptor)
+            await shard.Tenants.Where(t => t.Id == descriptor.TenantId).ExecuteUpdateAsync(
+                s => s.SetProperty(t => t.Status, t => t.Status), cancellationToken);
         var tenant = await CurrentTenantAsync(cancellationToken);
         if (tenant is null || tenant.Status != TenantStatus.Active) return Result<TenantLoginIdentifierMode>.NotFound("Workspace was not found.");
         var branding = tenant.Branding ?? new TenantBranding { TenantId = tenant.Id, IsPublic = true };
+        if (shard is not null)
+        {
+            var employees = shard.Employees.IgnoreQueryFilters().Where(e => e.TenantId == tenant.Id);
+            if (mode != TenantLoginIdentifierMode.EmployeeCodeOnly && branding.LoginIdentifierMode == TenantLoginIdentifierMode.EmployeeCodeOnly)
+            {
+                var contacts = await employees.Select(e => new { e.EmployeeCode, e.Id, Email = e.Email.Trim().ToLower() }).ToListAsync(cancellationToken);
+                var problems = contacts.GroupBy(e => e.Email)
+                    .Where(g => g.Count() > 1 || g.Key.Length == 0 || g.Key.EndsWith("@placeholder.local"))
+                    .Select(g => $"{(g.Key.EndsWith("@placeholder.local") || g.Key.Length == 0 ? "Missing official email" : "Duplicate official email " + g.Key)} ({string.Join(", ", g.Select(e => e.EmployeeCode ?? e.Id.ToString()))})").ToList();
+                if (problems.Count > 0)
+                    return Result<TenantLoginIdentifierMode>.Conflict(string.Join(". ", problems));
+                await employees.ExecuteUpdateAsync(s => s.SetProperty(e => e.OfficialEmailKey, e => e.Email.Trim().ToLower()), cancellationToken);
+            }
+            else if (mode == TenantLoginIdentifierMode.EmployeeCodeOnly)
+                await employees.Where(e => e.OfficialEmailKey != null).ExecuteUpdateAsync(s => s.SetProperty(e => e.OfficialEmailKey, (string?)null), cancellationToken);
+        }
         branding.LoginIdentifierMode = mode;
         if (tenant.Branding is null) _db.TenantBranding.Add(branding);
         await _db.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return Result<TenantLoginIdentifierMode>.Success(mode, "Login identifier setting saved.");
     }
 
@@ -146,10 +171,16 @@ public class TenantBrandingService : ITenantBrandingService
         return Result<TenantRecoverySettingsDto>.Success(new(b.PasswordRecoveryEnabled, b.AllowEmailOtp, b.AllowSmsOtp, b.OtpExpiryMinutes, b.OtpMaxAttempts, b.OtpResendCooldownSeconds, b.OtpMaxResends), "Password recovery settings saved.");
     }
 
-    private async Task<Tenant?> CurrentTenantAsync(CancellationToken cancellationToken)
+    private sealed record TenantSettings(Guid Id, TenantStatus Status, TenantBranding? Branding);
+
+    private async Task<TenantSettings?> CurrentTenantAsync(CancellationToken cancellationToken)
     {
         if (_shardContext.Current is not ShardDescriptor shard) return null;
-        return await _db.Tenants.Include(t => t.Branding).FirstOrDefaultAsync(t => t.Id == shard.TenantId, cancellationToken);
+        // Keep the branding entity tracked so the settings setters can save their changes.
+        return await _db.Tenants
+            .Where(t => t.Id == shard.TenantId)
+            .Select(t => new TenantSettings(t.Id, t.Status, t.Branding))
+            .FirstOrDefaultAsync(cancellationToken);
     }
 
     private static string? NullIfBlank(string? value) =>

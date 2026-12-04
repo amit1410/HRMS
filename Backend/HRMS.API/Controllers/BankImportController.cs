@@ -44,7 +44,7 @@ public sealed class BankImportController : ControllerBase
     [HasPermission(Permissions.BankMaster.Import)]
     [RequestSizeLimit(MaxUploadBytes)]
     public async Task<ActionResult<ApiResponse<BankImportPreview>>> Validate(
-        [FromForm] IFormFile? file,
+        IFormFile? file,
         [FromForm] BankImportMode mode = BankImportMode.CreateOnly,
         CancellationToken ct = default)
     {

@@ -32,7 +32,7 @@ public class SystemController : ControllerBase
     private readonly IHostEnvironment _environment;
     private readonly ILogger<SystemController> _logger;
     private readonly PasswordRecoveryProviderOptions? _recoveryProviders;
-    private readonly IEmailSender? _emailSender;
+    private readonly ITenantPasswordRecoveryEmailSender? _emailSender;
 
     /// <summary>
     /// Deliberately no <see cref="HrmsDbContext"/>. This endpoint is reachable at the apex — the address the
@@ -46,14 +46,15 @@ public class SystemController : ControllerBase
         IHostEnvironment environment,
         ILogger<SystemController> logger,
         PasswordRecoveryProviderOptions? recoveryProviders = null,
-        IEmailSender? emailSender = null)
+        IEmailSender? emailSender = null,
+        ITenantPasswordRecoveryEmailSender? tenantEmailSender = null)
     {
         _catalog = catalog;
         _scopeFactory = scopeFactory;
         _environment = environment;
         _logger = logger;
         _recoveryProviders = recoveryProviders;
-        _emailSender = emailSender;
+        _emailSender = tenantEmailSender ?? emailSender;
     }
 
     [HttpGet("info")]
@@ -89,7 +90,7 @@ public class SystemController : ControllerBase
             UserCount: breakdown.Summaries.Sum(summary => summary.UserCount),
             Tenants: breakdown.Summaries,
             Environment: _environment.EnvironmentName,
-            PasswordRecoveryEmailProvider: _recoveryProviders?.EmailProvider,
+            PasswordRecoveryEmailProvider: _recoveryProviders?.EffectiveTenantEmailProvider,
             PasswordRecoveryEmailSender: _emailSender?.GetType().Name,
             DevelopmentOtpAvailable: _environment.IsDevelopment()
                 && _emailSender is DevelopmentEmailSender,

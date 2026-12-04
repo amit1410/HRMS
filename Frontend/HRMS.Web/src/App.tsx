@@ -49,6 +49,8 @@ import { LeaveRequestPreviewPage } from './pages/leave/LeaveRequestPreviewPage.t
 import { LeaveWorkingDayCalendarPage } from './pages/leave/LeaveWorkingDayCalendarPage.tsx'
 import { MyLeaveRequestDetailPage, MyLeaveRequestsPage } from './pages/leave/MyLeaveRequestsPage.tsx'
 import { LeaveApprovalDetailPage, LeaveApprovalsPage } from './pages/leave/LeaveApprovalsPage.tsx'
+import { LeaveWorkflowSettingsPage } from './pages/leave/LeaveWorkflowSettingsPage.tsx'
+import { LeaveWorkflowAdminPage } from './pages/leave/LeaveWorkflowAdminPage.tsx'
 import { TeamLeaveCalendarPage } from './pages/leave/TeamLeaveCalendarPage.tsx'
 import { LeaveBalanceImportPage } from './pages/leave/LeaveBalanceImportPage.tsx'
 import { LeaveDashboardPage } from './pages/leave/LeaveDashboardPage.tsx'
@@ -270,8 +272,10 @@ function TenantApplication() {
                   <Route path="leave-management/my-requests/:requestId" element={<RequirePermission permission={Permissions.leave.requestViewOwn}><RequireEmployeeIdentity><MyLeaveRequestDetailPage /></RequireEmployeeIdentity></RequirePermission>} />
                   <Route path="leave-management/team-calendar" element={<RequirePermission anyOf={[Permissions.leave.requestViewOwn, Permissions.leave.dashboardViewAll, Permissions.leave.approve]}><TeamLeaveCalendarPage /></RequirePermission>} />
                   <Route path="leave-management/balances/import" element={<RequirePermission permission={Permissions.leave.balanceImport}><LeaveBalanceImportPage /></RequirePermission>} />
-                  <Route path="leave-management/approvals" element={<RequirePermission permission={Permissions.leave.approve}><LeaveApprovalsPage /></RequirePermission>} />
-                  <Route path="leave-management/approvals/:requestId" element={<RequirePermission permission={Permissions.leave.approve}><LeaveApprovalDetailPage /></RequirePermission>} />
+                  <Route path="leave-management/approvals" element={<LeaveApprovalsPage />} />
+                  <Route path="leave-management/approvals/:requestId" element={<LeaveApprovalDetailPage />} />
+                  <Route path="leave-management/approval-workflows" element={<RequirePermission permission={Permissions.leave.policyView}><LeaveWorkflowSettingsPage /></RequirePermission>} />
+                  <Route path="leave-management/approval-admin" element={<LeaveWorkflowAdminPage />} />
                     <Route path="attendance" element={<RequirePermission permission={Permissions.attendance.view}><AttendanceFoundationPage /></RequirePermission>} />
                     <Route path="attendance/shifts" element={<RequirePermission permission={Permissions.attendance.view}><AttendanceFoundationPage /></RequirePermission>} />
                     <Route path="attendance/applicability" element={<RequirePermission permission={Permissions.attendance.view}><AttendanceFoundationPage /></RequirePermission>} />

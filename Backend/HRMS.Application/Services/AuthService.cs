@@ -49,6 +49,7 @@ public class AuthService : IAuthService
     private readonly JwtSettings _jwtSettings;
     private readonly TimeProvider _timeProvider;
     private readonly IRoleResolutionService? _roleResolution;
+    private readonly IManagerRoleProvisioningService? _managerRoleProvisioning;
     private readonly ILogger<AuthService> _logger;
 
     public AuthService(
@@ -61,7 +62,8 @@ public class AuthService : IAuthService
         TimeProvider timeProvider,
         ILogger<AuthService> logger,
         ITenantBrandingService? tenantBranding = null,
-        IRoleResolutionService? roleResolution = null)
+        IRoleResolutionService? roleResolution = null,
+        IManagerRoleProvisioningService? managerRoleProvisioning = null)
     {
         _db = db;
         _passwordHasher = passwordHasher;
@@ -73,6 +75,7 @@ public class AuthService : IAuthService
         _timeProvider = timeProvider;
         _logger = logger;
         _roleResolution = roleResolution;
+        _managerRoleProvisioning = managerRoleProvisioning;
     }
 
     public async Task<Result<LoginResponse>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
@@ -117,20 +120,26 @@ public class AuthService : IAuthService
         // collation already is; SQLite is not).
         var modeResult = _tenantBranding is null
             ? null
-            : await _tenantBranding.GetForCurrentOrganizationAsync(cancellationToken);
-        var mode = modeResult?.Value?.LoginIdentifierMode ?? TenantLoginIdentifierMode.EmailOrEmployeeCode;
+            : await _tenantBranding.GetLoginIdentifierModeAsync(cancellationToken);
+        if (modeResult is { Succeeded: false }) return Result<LoginResponse>.Unauthorized(UnknownWorkspaceMessage);
+        var mode = modeResult?.Value ?? TenantLoginIdentifierMode.EmailOrEmployeeCode;
         User? user = null;
-        if (mode is TenantLoginIdentifierMode.EmailOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode)
+        if (request.AdminSignIn)
+        {
+            var admin = await FindByEmailAsync(tenant.Id, normalizedIdentifier, cancellationToken);
+            if (admin is not null && await IsPrivilegedAdminAsync(admin.Id, tenant.Id, cancellationToken)) user = admin;
+        }
+        else if (mode is TenantLoginIdentifierMode.EmailOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode)
         {
             user = await FindByEmailAsync(tenant.Id, normalizedIdentifier, cancellationToken);
         }
-        if (user is null && (mode is TenantLoginIdentifierMode.EmployeeCodeOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode))
+        if (!request.AdminSignIn && user is null && (mode is TenantLoginIdentifierMode.EmployeeCodeOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode))
         {
             user = await FindByEmployeeCodeAsync(tenant.Id, normalizedIdentifier, cancellationToken);
         }
         // Tenant administrators are deliberately never locked out by EmployeeCodeOnly. This fallback is
         // still tenant-scoped and does not infer an employee from email.
-        if (user is null && mode == TenantLoginIdentifierMode.EmployeeCodeOnly)
+        if (!request.AdminSignIn && user is null && mode == TenantLoginIdentifierMode.EmployeeCodeOnly)
         {
             var emailUser = await FindByEmailAsync(tenant.Id, normalizedIdentifier, cancellationToken);
             if (emailUser is not null && await IsPrivilegedAdminAsync(emailUser.Id, tenant.Id, cancellationToken)) user = emailUser;
@@ -192,11 +201,18 @@ public class AuthService : IAuthService
          where link.TenantId == tenantId && employee.EmployeeCode != null && employee.EmployeeCode.ToLower() == normalizedCode
          select user).FirstOrDefaultAsync(ct);
 
-    private Task<bool> IsPrivilegedAdminAsync(Guid userId, Guid tenantId, CancellationToken ct) =>
-        (from ur in _db.UserRoles.IgnoreQueryFilters()
-         join role in _db.Roles on ur.RoleId equals role.Id
-         where ur.TenantId == tenantId && ur.UserId == userId && (role.Name == RoleNames.TenantAdmin || role.Name == RoleNames.SuperAdmin)
+    private Task<bool> IsPrivilegedAdminAsync(Guid userId, Guid tenantId, CancellationToken ct)
+    {
+        var today = DateOnly.FromDateTime(_timeProvider.GetUtcNow().UtcDateTime);
+        var roles = _db.Roles.AsQueryable();
+        if (_db.SupportsTenantRoles)
+            roles = roles.Where(role => role.TenantId == null);
+        return (from ur in _db.UserRoles.IgnoreQueryFilters()
+         join role in roles on ur.RoleId equals role.Id
+         where ur.TenantId == tenantId && ur.UserId == userId && ur.EffectiveFrom <= today && (ur.EffectiveTo == null || ur.EffectiveTo >= today) &&
+               (role.Name == RoleNames.TenantAdmin || role.Name == RoleNames.SuperAdmin)
          select ur).AnyAsync(ct);
+    }
 
     public async Task<Result<LoginResponse>> RefreshAsync(RefreshTokenRequest request, CancellationToken cancellationToken = default)
     {
@@ -399,8 +415,7 @@ public class AuthService : IAuthService
     }
 
     /// <summary>
-    /// Mints an access token plus a fresh refresh token, records the refresh token's hash, and persists
-    /// everything (including any pending audit changes) in a single save.
+    /// Reconciles manager access before loading token claims and records the new refresh-token hash.
     /// </summary>
     private async Task<LoginResponse> IssueTokensAsync(
         User user,
@@ -409,6 +424,19 @@ public class AuthService : IAuthService
         CancellationToken cancellationToken,
         RefreshToken? replaces = null)
     {
+        if (_managerRoleProvisioning is not null)
+        {
+            var linkedEmployeeId = await _db.AccountEmployeeCurrentLinks.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TenantId == tenant.Id && x.UserId == user.Id)
+                .Select(x => (Guid?)x.EmployeeId).SingleOrDefaultAsync(cancellationToken);
+            if (linkedEmployeeId is Guid employeeId)
+            {
+                var reconciliation = await _managerRoleProvisioning.ReconcileManagerAccessAsync(tenant.Id, employeeId, cancellationToken);
+                if (reconciliation.AssignmentCreated)
+                    await _db.SaveChangesAsync(cancellationToken);
+            }
+        }
+
         var (roles, permissions) = await LoadAuthorizationAsync(user.Id, tenant.Id, cancellationToken);
 
         var accessToken = _tokenService.CreateAccessToken(new AccessTokenDescriptor(
@@ -475,8 +503,10 @@ public class AuthService : IAuthService
             return ([], []);
         }
 
-        var roles = await _db.Roles
-            .Where(r => roleIds.Contains(r.Id))
+        var roleQuery = _db.Roles.IgnoreQueryFilters().Where(r => roleIds.Contains(r.Id));
+        if (_db.SupportsTenantRoles)
+            roleQuery = roleQuery.Where(r => r.TenantId == null || r.TenantId == tenantId);
+        var roles = await roleQuery
             .OrderBy(r => r.Name)
             .Select(r => r.Name)
             .ToListAsync(cancellationToken);

@@ -105,6 +105,72 @@ describe('LeavePolicyConfigurationSections', () => {
     expect(screen.queryByText('Applicability Group 2')).not.toBeInTheDocument()
   })
 
+  it('offers Select all in all 15 searchable dropdowns and retains compatible children when a parent changes', async () => {
+    const holding = { id: 'holding-1', code: 'HC1', name: 'Holding One', isActive: true }
+    const otherHolding = { ...holding, id: 'holding-2', code: 'HC2', name: 'Holding Two' }
+    const lob = { id: 'lob-1', code: 'LOB1', name: 'Operations', isActive: true, parentId: holding.id }
+    const otherLob = { ...lob, id: 'lob-2', code: 'LOB2', name: 'Services', parentId: otherHolding.id }
+    stub.on('get', '/api/master-data/holding-companies', () => ({ data: ok([holding, otherHolding]) }))
+    stub.on('get', '/api/master-data/lines-of-business', () => ({ data: ok([lob, otherLob]) }))
+    stub.on('get', /\/api\/master-data\//, () => ({ data: ok([]) }))
+    stub.on('get', '/api/countries', () => ({ data: ok(paged([])) }))
+    stub.on('get', '/api/designations', () => ({ data: ok(paged([])) }))
+    renderSections()
+    await screen.findByText('Tenant-wide applicability')
+    await userEvent.click(screen.getByRole('button', { name: /Add Applicability Group/ }))
+
+    expect(screen.getAllByRole('button', { name: /^Show .* options$/ })).toHaveLength(15)
+    const toggle = (label: string) => userEvent.click(screen.getByRole('button', { name: `Show ${label} options` }))
+    const choice = (name: string) => screen.getByRole('checkbox', { name })
+    await toggle('LOB')
+    expect(choice('Select all')).toBeChecked()
+    await userEvent.click(await screen.findByRole('checkbox', { name: 'LOB1 - Operations' }))
+    await userEvent.click(choice('LOB2 - Services'))
+    const input = screen.getByRole('combobox', { name: 'LOB' })
+    await userEvent.click(input)
+    await userEvent.type(input, 'oper')
+    expect(choice('LOB1 - Operations')).toBeChecked()
+    expect(screen.queryByRole('checkbox', { name: 'LOB2 - Services' })).not.toBeInTheDocument()
+    await userEvent.clear(input)
+    await userEvent.type(input, 'lob1')
+    expect(choice('LOB1 - Operations')).toBeChecked()
+    await toggle('Holding Company')
+    await userEvent.click(choice('HC1 - Holding One'))
+    expect(screen.getByText(/Removed.*LOB2 - Services/)).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'LOB' })).toHaveValue('LOB1 - Operations')
+    await userEvent.click(choice('HC2 - Holding Two'))
+    await userEvent.click(choice('HC1 - Holding One'))
+    expect(screen.getByText(/Choose new values or explicitly select All/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save Applicability' })).toBeDisabled()
+    await toggle('LOB')
+    expect(choice('Select all')).not.toBeChecked()
+    expect(choice('LOB2 - Services')).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'LOB1 - Operations' })).not.toBeInTheDocument()
+    await userEvent.click(choice('Select all'))
+    expect(screen.getByRole('button', { name: 'Save Applicability' })).toBeEnabled()
+    await userEvent.click(screen.getByRole('button', { name: /Add Applicability Group/ }))
+    expect(screen.getByText(/An unrestricted group makes this policy apply to all employees/)).toBeInTheDocument()
+  })
+
+  it('distinguishes empty, forbidden, and failed lookups', async () => {
+    stub.on('get', '/api/master-data/holding-companies', () => ({ data: ok([]) }))
+    stub.on('get', '/api/master-data/organisations', () => ({ status: 403, data: fail('Forbidden') }))
+    stub.on('get', '/api/master-data/departments', () => ({ status: 500, data: fail('Lookup failed') }))
+    stub.on('get', /\/api\/master-data\//, () => ({ data: ok([]) }))
+    stub.on('get', '/api/countries', () => ({ data: ok(paged([])) }))
+    stub.on('get', '/api/designations', () => ({ data: ok(paged([])) }))
+    renderSections()
+    await screen.findByText('Tenant-wide applicability')
+    await userEvent.click(screen.getByRole('button', { name: /Add Applicability Group/ }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Show Holding Company options' }))
+    expect(await screen.findByText('No options available.')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Show Organization options' }))
+    expect(await screen.findByText('You do not have permission to view these options.')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Show Department options' }))
+    expect(await screen.findByText('Unable to load options.')).toBeInTheDocument()
+  })
+
   it('is read-only for PolicyView and keeps persisted configuration visible', async () => {
     const group = { id: 'group-1', gender: null, holdingCompanyId: null, lobId: null, organisationId: null, departmentId: null, subDepartmentId: null, sectionId: null, subSectionId: null, functionId: null, subFunctionId: null, gradeId: null, designationId: null, employeeTypeId: null, countryLocationId: null, workLocationId: null, costCenterId: null }
     renderSections([Permissions.leave.policyView], [group])

@@ -52,9 +52,21 @@ export function EmployeeCodeConfigurationPage() {
   const flash = useFlash()
   const { can } = useAuth()
   const canManage = can(Permissions.employeeCodeConfiguration.manage)
-  const { data, error, isLoading, refetch } = useApiQuery((signal) => getEmployeeCodeConfiguration(signal), [])
+  const { data, error, isLoading, refetch } = useApiQuery(async (signal) => {
+    try {
+      return await getEmployeeCodeConfiguration(signal)
+    } catch (failure) {
+      // The single-resource endpoint uses 404 until the first configuration is created.
+      if (failure instanceof ApiError && failure.status === 404 &&
+        failure.message === 'Employee Code configuration has not been created.') return null
+      throw failure
+    }
+  }, [])
   const versionsQuery = useApiQuery((signal) => getEmployeeCodeConfigurationVersions(signal), [])
   const rulesQuery = useApiQuery((signal) => getEmployeeCodeRules(signal), [])
+  const configurationLoading = isLoading || versionsQuery.isLoading
+  const configurationLoadFailed = Boolean(error || versionsQuery.error)
+  const canEditConfiguration = canManage && !configurationLoading && !configurationLoadFailed
   const [autoGenerate, setAutoGenerate] = useState(false)
   const [generationMethod, setGenerationMethod] = useState<'Simple' | 'RuleBased'>('Simple')
   const [prefix, setPrefix] = useState('EMP')
@@ -281,17 +293,21 @@ export function EmployeeCodeConfigurationPage() {
       {error ? <Notice tone="error">Unable to load Employee Code configuration.</Notice> : null}
       {configurationError ? <Notice tone="error">{configurationError}</Notice> : null}
       <Card title="Configuration records" subtitle="Select a date-effective version to review or edit it.">
-        {canManage ? <div className="form-actions"><button className="button button-secondary" type="button" onClick={createConfiguration}>New configuration</button></div> : null}
+        {canEditConfiguration ? <div className="form-actions"><button className="button button-secondary" type="button" onClick={createConfiguration}>New configuration</button></div> : null}
         {versionsQuery.error ? <Notice tone="error">Unable to load Employee Code configuration records.</Notice> : null}
         {versionsQuery.data?.length ? <div className="stack-list" aria-label="Employee Code configuration records">
           {versionsQuery.data.map(configuration => <div className="list-row" key={configuration.versionId}>
             <div><strong>{configuration.assignmentMode === 'Manual' || configuration.assignmentMode === 0 ? 'Manual' : 'Automatic'} · {configuration.prefix}</strong><span className="muted">{configuration.effectiveFrom.slice(0, 10)} to {configuration.effectiveTo?.slice(0, 10) ?? 'No end date'} · Next number {configuration.nextNumber} · {configuration.isActive ? 'Active' : 'Inactive'}</span></div>
-            {canManage ? <button className="button button-link" type="button" onClick={() => editConfiguration(configuration)} aria-label={`Edit configuration starting ${configuration.effectiveFrom.slice(0, 10)}`}>Edit</button> : null}
+            {canEditConfiguration ? <button className="button button-link" type="button" onClick={() => editConfiguration(configuration)} aria-label={`Edit configuration starting ${configuration.effectiveFrom.slice(0, 10)}`}>Edit</button> : null}
           </div>)}
-        </div> : versionsQuery.isLoading ? <p className="muted">Loading configuration records…</p> : <p className="muted">No configuration versions exist yet.</p>}
+        </div> : !configurationLoadFailed && (configurationLoading || versionsQuery.isRefreshing)
+          ? <p className="muted">Loading configuration records…</p>
+          : !configurationLoadFailed && versionsQuery.data?.length === 0
+            ? <p className="muted">No configuration versions exist yet.</p>
+            : null}
       </Card>
       <Card title="Employee Code Assignment" subtitle="Choose whether HR users enter codes or the system generates them.">
-        {isLoading ? <p className="muted">Loading configuration…</p> : (
+        {configurationLoadFailed ? null : configurationLoading ? <p className="muted">Loading configuration…</p> : (
           <form className="form-stack" onSubmit={submit}>
             <fieldset className="choice-group">
               <legend>Assignment mode</legend>

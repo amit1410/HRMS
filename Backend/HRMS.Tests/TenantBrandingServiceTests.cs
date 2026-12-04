@@ -22,6 +22,27 @@ namespace HRMS.Tests;
 public class TenantBrandingServiceTests
 {
     [Fact]
+    public async Task Settings_can_be_read_and_updated_without_the_catalog_tenant_address()
+    {
+        using var database = await CreateDatabaseAsync();
+        var shardContext = new ShardContext();
+        shardContext.Use(TestShards.For(TestShards.Demo01Host));
+
+        using (var catalog = database.CreateCatalogContext())
+        {
+            await catalog.Database.ExecuteSqlRawAsync("ALTER TABLE Tenants DROP COLUMN Address");
+            var service = new TenantBrandingService(catalog, shardContext);
+            Assert.True((await service.GetRecoverySettingsAsync()).Succeeded);
+            Assert.True((await service.GetLoginIdentifierModeAsync()).Succeeded);
+            Assert.True((await service.SetLoginIdentifierModeAsync(TenantLoginIdentifierMode.EmployeeCodeOnly)).Succeeded);
+        }
+
+        using var reopenedCatalog = database.CreateCatalogContext();
+        var saved = await new TenantBrandingService(reopenedCatalog, shardContext).GetLoginIdentifierModeAsync();
+        Assert.Equal(TenantLoginIdentifierMode.EmployeeCodeOnly, saved.Value);
+    }
+
+    [Fact]
     public async Task Branding_is_returned_for_an_organization_that_has_opted_in()
     {
         using var database = await CreateDatabaseAsync();

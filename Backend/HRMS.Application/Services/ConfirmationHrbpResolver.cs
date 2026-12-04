@@ -80,7 +80,7 @@ public sealed class ConfirmationHrbpResolver : IConfirmationHrbpResolver
         return new(ConfirmationHrbpResolutionStatus.Resolved, employeeIds[0], "HRBP reviewer resolved.");
     }
 
-    private static bool ScopesCover(ICollection<UserRoleAssignmentScope> scopes, EffectiveEmploymentSnapshot h)
+    internal static bool ScopesCover(ICollection<UserRoleAssignmentScope> scopes, EffectiveEmploymentSnapshot h)
     {
         // AND across dimensions, OR within a dimension (same as EmployeeAccessScopeService).
         foreach (var dimension in scopes.GroupBy(s => s.ScopeType))

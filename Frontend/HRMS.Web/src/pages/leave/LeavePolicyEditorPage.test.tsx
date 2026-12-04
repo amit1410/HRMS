@@ -18,7 +18,7 @@ describe('LeavePolicyEditorPage', () => {
   beforeEach(() => { stub = installStubAdapter() })
   afterEach(() => stub.restore())
   function renderPage(permissions: string[] = [Permissions.leave.policyView], route = '/leave-management/policies/policy-1') { return renderAsUser(<Routes><Route path="/leave-management/policies/:policyId" element={<LeavePolicyEditorPage />} /></Routes>, { user: makeUser({ permissions }), route }) }
-  function setup() { stub.on('get', '/api/leave-policies/policy-1/versions', () => ({ data: ok(paged([published, draft])) })); stub.on('get', '/api/leave-policies/policy-1/editor', call => { const requestedVersionId = typeof call.params.versionId === 'string' ? call.params.versionId : undefined; const currentVersion = requestedVersionId === 'version-1' ? draft : requestedVersionId === 'version-2' ? published : null; return { data: ok({ policy, currentVersion, leaveTypes: [], applicabilityGroups: [] }) } }) }
+  function setup() { stub.on('get', '/api/leave-policies/policy-1/versions', () => ({ data: ok(paged([published, draft])) })); stub.on('get', '/api/leave-policies/policy-1/editor', call => { const requestedVersionId = typeof call.params.versionId === 'string' ? call.params.versionId : undefined; const currentVersion = requestedVersionId === 'version-1' ? draft : requestedVersionId === 'version-2' ? published : null; return { data: ok({ policy, currentVersion, leaveTypes: [], applicabilityGroups: [], supportsMultiSelectApplicability: true }) } }) }
   async function selectVersion(versionId: string) { const initialSelector = await screen.findByRole('combobox', { name: 'Policy version' }); await waitFor(() => expect(initialSelector.querySelector(`option[value="${versionId}"]`)).not.toBeNull()); await userEvent.selectOptions(initialSelector, versionId); await waitFor(() => expect(screen.getByRole('combobox', { name: 'Policy version' })).toHaveValue(versionId)); await waitFor(() => expect(screen.queryByText('Loading Leave Policy')).not.toBeInTheDocument()); await waitFor(() => expect(screen.queryByText('No version selected. Create a Draft Version to begin.')).not.toBeInTheDocument()) }
 
   it('loads policy details and version selector', async () => { setup(); renderPage(); expect(await screen.findByRole('heading', { name: /IND-CORP/ })).toBeInTheDocument(); const selector = await screen.findByRole('combobox', { name: 'Policy version' }); expect(selector).toHaveValue(''); await waitFor(() => { expect(selector.querySelector('option[value="version-1"]')).toBeInTheDocument(); expect(selector.querySelector('option[value="version-2"]')).toBeInTheDocument() }); await selectVersion('version-1'); await waitFor(() => expect(stub.callsTo('get', '/api/leave-policies/policy-1/editor').some(call => call.params.versionId === 'version-1')).toBe(true)); expect(screen.getByText('You can view this Draft but do not have edit permission.')).toBeInTheDocument() })
@@ -42,6 +42,56 @@ describe('LeavePolicyEditorPage', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save Leave Types' }))
     await waitFor(() => expect(editorLoads).toBe(2))
     expect(screen.getByRole('checkbox', { name: /CL.*Casual Leave/ })).toBeChecked()
+  })
+  it('keeps Applicability selections through Continue and Back and reloads the saved draft', async () => {
+    setup()
+    const route = '/leave-management/policies/policy-1?versionId=version-1'
+    const applicability = '/api/leave-policies/policy-1/versions/version-1/applicability'
+    const holding = { id: 'holding-1', code: 'HC1', name: 'Holding Company One', isActive: true }
+    let savedGroups: unknown[] = []
+    stub.on('get', '/api/leave-types', () => ({ data: ok(paged([])) }))
+    stub.on('get', '/api/master-data/holding-companies', () => ({ data: ok([holding]) }))
+    stub.on('get', /\/api\/master-data\//, () => ({ data: ok([]) }))
+    stub.on('get', '/api/countries', () => ({ data: ok(paged([])) }))
+    stub.on('get', '/api/designations', () => ({ data: ok(paged([])) }))
+    stub.on('get', '/api/leave-policies/policy-1/versions/version-1/eligibility', () => ({ data: ok(null) }))
+    stub.on('get', applicability, () => ({ data: ok(savedGroups) }))
+    stub.on('put', applicability, call => {
+      const { groups } = call.body as { groups: object[] }
+      savedGroups = groups.map(group => ({ id: 'group-1', ...group }))
+      return { data: ok(savedGroups) }
+    })
+    const page = renderPage([Permissions.leave.policyManage], route)
+    await userEvent.click(await screen.findByText('Leave Types & Applicability'))
+    await screen.findByText('Tenant-wide applicability')
+    await userEvent.click(screen.getByRole('button', { name: /Add Applicability Group/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Show Holding Company options' }))
+    await userEvent.click(await screen.findByRole('checkbox', { name: 'HC1 - Holding Company One' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(screen.queryByRole('heading', { name: '4. Applicability' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(screen.getByRole('combobox', { name: 'Holding Company' })).toHaveValue('HC1 - Holding Company One')
+    expect(stub.callsTo('put', applicability)).toHaveLength(0)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save Applicability' }))
+    await screen.findByText('Applicability saved.')
+    expect(stub.callsTo('put', applicability)[0]?.body).toMatchObject({ groups: [{ selectedValues: { holdingCompanyId: [holding.id] } }], concurrencyToken: draft.concurrencyToken })
+    page.unmount()
+    renderPage([Permissions.leave.policyManage], route)
+    await userEvent.click(await screen.findByText('Leave Types & Applicability'))
+    expect(await screen.findByDisplayValue('HC1 - Holding Company One')).toBeInTheDocument()
+  })
+  it('blocks applicability saves against a server without multi-select support', async () => {
+    setup()
+    stub.on('get', '/api/leave-policies/policy-1/editor', () => ({ data: ok({ policy, currentVersion: draft, leaveTypes: [], applicabilityGroups: [] }) }))
+    stub.on('get', '/api/leave-types', () => ({ data: ok(paged([])) }))
+    const applicability = '/api/leave-policies/policy-1/versions/version-1/applicability'
+    stub.on('get', applicability, () => ({ data: ok([]) }))
+    renderPage([Permissions.leave.policyManage], '/leave-management/policies/policy-1?versionId=version-1')
+    await userEvent.click(await screen.findByText('Leave Types & Applicability'))
+    await screen.findByText('Tenant-wide applicability')
+    expect(screen.getByRole('button', { name: 'Save Applicability' })).toBeDisabled()
+    expect(stub.callsTo('put', applicability)).toHaveLength(0)
   })
   it('rejects an invalid effective range without submitting', async () => { setup(); renderPage([Permissions.leave.policyManage]); await selectVersion('version-1'); await userEvent.clear(screen.getByLabelText(/Effective To/)); await userEvent.type(screen.getByLabelText(/Effective To/), '2026-12-31'); await userEvent.click(screen.getByRole('button', { name: 'Save Draft' })); expect(await screen.findByText('Effective From must be on or before Effective To.')).toBeInTheDocument(); expect(stub.callsTo('put', '/api/leave-policies/policy-1/versions/version-1')).toHaveLength(0) })
   it('preserves Draft form on a 409 conflict', async () => { setup(); stub.on('put', '/api/leave-policies/policy-1/versions/version-1', () => ({ status: 409, data: fail('Configuration changed by another user. Reload before saving.') })); renderPage([Permissions.leave.policyManage]); await selectVersion('version-1'); await userEvent.click(screen.getByRole('button', { name: 'Save Draft' })); expect(await screen.findByText(/changed by another user/)).toBeInTheDocument(); expect(screen.getByDisplayValue('2027-01-01')).toBeInTheDocument() })

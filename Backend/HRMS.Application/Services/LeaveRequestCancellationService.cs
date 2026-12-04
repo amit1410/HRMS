@@ -97,81 +97,12 @@ public sealed class LeaveRequestCancellationService : ILeaveRequestCancellationS
                     $"{LeaveRequestCancellationErrorCodes.InvalidStatusTransition}: Only Approved requests can be cancelled.");
             }
 
-            var capturedRule = await _db.LeavePolicyRules
-                .Include(x => x.CancellationRule)
-                .Include(x => x.EntitlementRule)
-                .SingleOrDefaultAsync(x =>
-                    x.TenantId == identity.TenantId &&
-                    x.Id == request.LeavePolicyRuleId &&
-                    x.LeavePolicyVersionId == request.LeavePolicyVersionId &&
-                    x.LeaveTypeId == request.LeaveTypeId,
-                    cancellationToken);
-            if (capturedRule is null || capturedRule.CancellationRule is null || !capturedRule.CancellationRule.CancelAllowed)
+            var failure = await RestoreApprovedLeaveAsync(identity, request, cancellationToken);
+            if (failure is not null)
             {
                 await transaction.RollbackAsync(cancellationToken);
-                return Result<LeaveRequestCancellationResult>.Conflict(
-                    $"{LeaveRequestCancellationErrorCodes.CancellationNotAllowed}: Cancellation is not allowed for this leave request.");
-            }
-
-            if (capturedRule.EntitlementRule is null)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                return Result<LeaveRequestCancellationResult>.Conflict(
-                    $"{LeaveRequestCancellationErrorCodes.UnsupportedConfiguration}: The captured entitlement configuration is unavailable.");
-            }
-
-            var isCompOff = await _db.LeaveTypes.AsNoTracking().Where(x => x.TenantId == identity.TenantId && x.Id == request.LeaveTypeId).Select(x => (bool?)x.IsCompOff).SingleOrDefaultAsync(cancellationToken) == true;
-            if (isCompOff)
-            {
-                if (_compOffService is null)
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                    return Result<LeaveRequestCancellationResult>.Conflict("Comp-Off accounting is unavailable.");
-                }
-                var restored = await _compOffService.RestoreAsync(request.Id, cancellationToken);
-                if (!restored.Succeeded)
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                    return Result<LeaveRequestCancellationResult>.Conflict(restored.Message);
-                }
-            }
-
-            if (!isCompOff && capturedRule.EntitlementRule.EntitlementMode == EntitlementMode.Allocated)
-            {
-                if (_balanceAccountingService is null)
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                    return Result<LeaveRequestCancellationResult>.Conflict(
-                        $"{LeaveRequestCancellationErrorCodes.AllocatedCancellationBalanceReleaseNotReady}: Allocated leave cannot be cancelled until balance restoration is configured.");
-                }
-
-                var accounting = await _balanceAccountingService.RestoreConsumptionAsync(new(
-                    identity.TenantId,
-                    request.Id,
-                    request.EmployeeId,
-                    request.LeaveTypeId,
-                    request.LeavePeriodId,
-                    request.LeavePolicyVersionId,
-                    request.LeavePolicyRuleId,
-                    request.ChargeableQuantity,
-                    request.StartDate,
-                    LeaveBalanceActorType.User,
-                    identity.UserId,
-                    identity.EmployeeId,
-                    null), cancellationToken);
-                if (!accounting.Succeeded)
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                    _db.ClearChangeTracker();
-                    return Result<LeaveRequestCancellationResult>.Conflict(
-                        $"{LeaveRequestCancellationErrorCodes.AllocatedConsumptionNotFound}: The request does not have sufficient consumed balance to restore.");
-                }
-            }
-            else if (!isCompOff && capturedRule.EntitlementRule.EntitlementMode is not (EntitlementMode.Unlimited or EntitlementMode.NoBalanceRequired))
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                return Result<LeaveRequestCancellationResult>.Conflict(
-                    $"{LeaveRequestCancellationErrorCodes.UnsupportedConfiguration}: The captured entitlement mode is not supported for cancellation.");
+                _db.ClearChangeTracker();
+                return failure;
             }
 
             var occurredAt = _timeProvider.GetUtcNow().UtcDateTime;
@@ -222,6 +153,81 @@ public sealed class LeaveRequestCancellationService : ILeaveRequestCancellationS
 
             throw;
         }
+    }
+
+    internal async Task<Result<LeaveRequestCancellationResult>?> RestoreApprovedLeaveAsync(
+        RuntimeEmployeeIdentity identity, LeaveRequest request, CancellationToken cancellationToken)
+    {
+        var capturedRule = await _db.LeavePolicyRules
+            .Include(x => x.CancellationRule)
+            .Include(x => x.EntitlementRule)
+            .SingleOrDefaultAsync(x =>
+                x.TenantId == identity.TenantId &&
+                x.Id == request.LeavePolicyRuleId &&
+                x.LeavePolicyVersionId == request.LeavePolicyVersionId &&
+                x.LeaveTypeId == request.LeaveTypeId,
+                cancellationToken);
+        if (capturedRule is null || capturedRule.CancellationRule is null || !capturedRule.CancellationRule.CancelAllowed)
+        {
+            return Result<LeaveRequestCancellationResult>.Conflict(
+                $"{LeaveRequestCancellationErrorCodes.CancellationNotAllowed}: Cancellation is not allowed for this leave request.");
+        }
+
+        if (capturedRule.EntitlementRule is null)
+        {
+            return Result<LeaveRequestCancellationResult>.Conflict(
+                $"{LeaveRequestCancellationErrorCodes.UnsupportedConfiguration}: The captured entitlement configuration is unavailable.");
+        }
+
+        var isCompOff = await _db.LeaveTypes.AsNoTracking().Where(x => x.TenantId == identity.TenantId && x.Id == request.LeaveTypeId).Select(x => (bool?)x.IsCompOff).SingleOrDefaultAsync(cancellationToken) == true;
+        if (isCompOff)
+        {
+            if (_compOffService is null)
+            {
+                return Result<LeaveRequestCancellationResult>.Conflict("Comp-Off accounting is unavailable.");
+            }
+            var restored = await _compOffService.RestoreAsync(request.Id, cancellationToken);
+            if (!restored.Succeeded)
+            {
+                return Result<LeaveRequestCancellationResult>.Conflict(restored.Message);
+            }
+        }
+
+        if (!isCompOff && capturedRule.EntitlementRule.EntitlementMode == EntitlementMode.Allocated)
+        {
+            if (_balanceAccountingService is null)
+            {
+                return Result<LeaveRequestCancellationResult>.Conflict(
+                    $"{LeaveRequestCancellationErrorCodes.AllocatedCancellationBalanceReleaseNotReady}: Allocated leave cannot be cancelled until balance restoration is configured.");
+            }
+
+            var accounting = await _balanceAccountingService.RestoreConsumptionAsync(new(
+                identity.TenantId,
+                request.Id,
+                request.EmployeeId,
+                request.LeaveTypeId,
+                request.LeavePeriodId,
+                request.LeavePolicyVersionId,
+                request.LeavePolicyRuleId,
+                request.ChargeableQuantity,
+                request.StartDate,
+                LeaveBalanceActorType.User,
+                identity.UserId,
+                identity.EmployeeId == Guid.Empty ? null : identity.EmployeeId,
+                null), cancellationToken);
+            if (!accounting.Succeeded)
+            {
+                return Result<LeaveRequestCancellationResult>.Conflict(
+                    $"{LeaveRequestCancellationErrorCodes.AllocatedConsumptionNotFound}: The request does not have sufficient consumed balance to restore.");
+            }
+        }
+        else if (!isCompOff && capturedRule.EntitlementRule.EntitlementMode is not (EntitlementMode.Unlimited or EntitlementMode.NoBalanceRequired))
+        {
+            return Result<LeaveRequestCancellationResult>.Conflict(
+                $"{LeaveRequestCancellationErrorCodes.UnsupportedConfiguration}: The captured entitlement mode is not supported for cancellation.");
+        }
+
+        return null;
     }
 
     private bool IsDeadlock(Exception exception) => _deadlockClassifier?.IsDeadlock(exception) == true;

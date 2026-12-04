@@ -37,7 +37,7 @@ public sealed class ManagerRoleProvisioningService : IManagerRoleProvisioningSer
             x.EffectiveFrom <= today && (x.EffectiveTo == null || x.EffectiveTo >= today) &&
             x.EmploymentStatus == EmployeeStatus.Active, cancellationToken);
         var hasEffectiveSubordinate = await _db.EmployeeEmploymentHistory.AnyAsync(x =>
-            x.TenantId == tenantId && !x.IsSuperseded && x.ManagerId == managerEmployeeId &&
+            x.TenantId == tenantId && !x.IsSuperseded && x.ManagerId == managerEmployeeId && x.EmployeeId != managerEmployeeId &&
             x.EffectiveFrom <= today && (x.EffectiveTo == null || x.EffectiveTo >= today) &&
             x.EmploymentStatus == EmployeeStatus.Active, cancellationToken);
         if (!managerIsActive || !hasEffectiveSubordinate)
@@ -83,7 +83,7 @@ public sealed class ManagerRoleProvisioningService : IManagerRoleProvisioningSer
             x.EffectiveFrom <= today && (x.EffectiveTo == null || x.EffectiveTo >= today) &&
             x.EmploymentStatus == EmployeeStatus.Active, cancellationToken);
         var isManager = await _db.EmployeeEmploymentHistory.AnyAsync(x =>
-            x.TenantId == tenantId && !x.IsSuperseded && x.ManagerId == employeeId &&
+            x.TenantId == tenantId && !x.IsSuperseded && x.ManagerId == employeeId && x.EmployeeId != employeeId &&
             x.EffectiveFrom <= today && (x.EffectiveTo == null || x.EffectiveTo >= today) &&
             x.EmploymentStatus == EmployeeStatus.Active, cancellationToken);
         if (!managerIsActive || !isManager)

@@ -19,7 +19,7 @@ public sealed class EmployeeBulkImportExecutionController(IEmployeeBulkImportExe
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(IEmployeeBulkUploadValidationService.MaximumFileBytes)]
     [RequestFormLimits(MultipartBodyLengthLimit = IEmployeeBulkUploadValidationService.MaximumFileBytes)]
-    public async Task<ActionResult<ApiResponse<EmployeeBulkImportPreparationDto>>> Prepare([FromForm] IFormFile? file, [FromForm] EmployeeImportMode mode = EmployeeImportMode.CreateOnly, CancellationToken cancellationToken = default)
+    public async Task<ActionResult<ApiResponse<EmployeeBulkImportPreparationDto>>> Prepare(IFormFile? file, [FromForm] EmployeeImportMode mode = EmployeeImportMode.CreateOnly, CancellationToken cancellationToken = default)
     {
         Response.Headers.CacheControl = "no-store";
         if (file is null || file.Length == 0) return BadRequest(new ApiResponse { Message = "An XLSX workbook is required." });

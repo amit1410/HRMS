@@ -6,6 +6,7 @@ namespace HRMS.Application.Abstractions;
 public interface IRoleAssignmentService
 {
     Task<Result<IReadOnlyList<RoleSummary>>> GetRolesAsync(bool assignableOnly, CancellationToken ct = default);
+    Task<Result<RoleSummary>> CreateRoleAsync(CreateTenantRole input, CancellationToken ct = default);
     Task<Result<PagedResult<RoleAssignmentDto>>> GetAssignmentsAsync(RoleAssignmentQuery query, CancellationToken ct = default);
     Task<Result<PagedResult<RoleManagementCandidateDto>>> GetCandidatesAsync(PagedQuery query, CancellationToken ct = default);
     Task<Result<IReadOnlyList<RoleAssignmentDto>>> GetUserAssignmentsAsync(Guid userId, CancellationToken ct = default);
@@ -15,4 +16,5 @@ public interface IRoleAssignmentService
     Task<Result<IReadOnlyList<RoleAssignmentHistoryDto>>> GetUserHistoryAsync(Guid userId, CancellationToken ct = default);
 }
 
-public sealed record RoleSummary(int Id, string Name, string? Description);
+public sealed record RoleSummary(int Id, string Name, string? Description, bool? IsCustom = null);
+public sealed record CreateTenantRole(string Name, string? Description, bool GrantLeaveApproval = false);

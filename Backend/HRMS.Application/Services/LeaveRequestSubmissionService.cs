@@ -25,6 +25,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
     private readonly ILeaveBalanceAccountingService? _balanceAccountingService;
     private readonly ICompOffService? _compOffService;
     private readonly ILeaveNotificationService? _notificationService;
+    private readonly LeaveWorkflowService? _workflow;
 
     public LeaveRequestSubmissionService(
         IHrmsDbContext db,
@@ -37,7 +38,8 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         IDatabaseTransientErrorClassifier? deadlockClassifier = null,
         ILeaveBalanceAccountingService? balanceAccountingService = null,
         ICompOffService? compOffService = null,
-        ILeaveNotificationService? notificationService = null)
+        ILeaveNotificationService? notificationService = null,
+        LeaveWorkflowService? workflow = null)
     {
         _db = db;
         _identityResolver = identityResolver;
@@ -50,6 +52,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         _balanceAccountingService = balanceAccountingService;
         _compOffService = compOffService;
         _notificationService = notificationService;
+        _workflow = workflow;
     }
 
     public async Task<Result<LeaveRequestSubmissionResult>> SubmitAsync(
@@ -76,13 +79,21 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         }
     }
 
+    internal Task<Result<LeaveRequestSubmissionResult>> SubmitReplacementAsync(
+        RuntimeEmployeeIdentity actor, Guid employeeId, LeaveRequestSubmissionInput input, CancellationToken ct)
+    {
+        if (_db.CurrentTransaction is null)
+            throw new InvalidOperationException("Replacement submission requires the existing employee transaction.");
+        return SubmitAttemptAsync(new(actor.TenantId, actor.UserId, employeeId), input, ct, actor);
+    }
+
     private async Task<Result<LeaveRequestSubmissionResult>> SubmitAttemptAsync(
         RuntimeEmployeeIdentity identity,
         LeaveRequestSubmissionInput input,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, RuntimeEmployeeIdentity? replacementActor = null)
     {
 
-        var validation = await ValidateAsync(input, cancellationToken);
+        var validation = await ValidateAsync(input, identity, replacementActor is not null, cancellationToken);
         if (!validation.Succeeded || validation.Value is null)
             return Convert(validation);
 
@@ -99,10 +110,11 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         if (initialEntitlementFailure is not null)
             return initialEntitlementFailure;
 
-        await using var transaction = await _db.BeginTransactionAsync(cancellationToken);
+        await using var transaction = replacementActor is null ? await _db.BeginTransactionAsync(cancellationToken) : null;
         try
         {
-            await _submissionLock.AcquireAsync(identity.TenantId, identity.EmployeeId, cancellationToken);
+            if (transaction is not null)
+                await _submissionLock.AcquireAsync(identity.TenantId, identity.EmployeeId, cancellationToken);
 
             var existing = await FindExistingAsync(
                 identity.TenantId,
@@ -113,17 +125,17 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
                 return await ReplayOrConflictAsync(existing, validation.Value, transaction, cancellationToken);
 
             // Persistence-sensitive validation is deliberately repeated while the employee scope is held.
-            validation = await ValidateAsync(input, cancellationToken);
+            validation = await ValidateAsync(input, identity, replacementActor is not null, cancellationToken);
             if (!validation.Succeeded || validation.Value is null)
             {
-                await transaction.RollbackAsync(cancellationToken);
+                if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                 return Convert(validation);
             }
 
             var authoritative = validation.Value;
             if (authoritative.EmployeeId != identity.EmployeeId)
             {
-                await transaction.RollbackAsync(cancellationToken);
+                if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                 return Result<LeaveRequestSubmissionResult>.Conflict(
                     $"{LeaveRequestSubmissionErrorCodes.ConcurrencyConflict}: The authenticated Employee context changed during submission.");
             }
@@ -131,7 +143,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
             var entitlementFailure = ValidatePersistableEntitlement(authoritative);
             if (entitlementFailure is not null)
             {
-                await transaction.RollbackAsync(cancellationToken);
+                if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                 return entitlementFailure;
             }
 
@@ -142,13 +154,19 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
                 cancellationToken);
             if (overlap)
             {
-                await transaction.RollbackAsync(cancellationToken);
+                if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                 return Result<LeaveRequestSubmissionResult>.Conflict(
                     $"{LeaveRequestSubmissionErrorCodes.Overlap}: The request overlaps an active Leave request.");
             }
 
+            if (replacementActor is not null && !await _workflow!.IsPeriodOpenAsync(identity.TenantId, identity.EmployeeId,
+                    authoritative.LeaveTypeId, authoritative.LeavePeriodId, cancellationToken))
+                return Result<LeaveRequestSubmissionResult>.Conflict("The replacement leave period is closed.");
+
             var submittedAt = _timeProvider.GetUtcNow().UtcDateTime;
             var request = CreateRequest(identity.TenantId, authoritative, submittedAt);
+            if (_workflow?.IsEnabled == true)
+                await _workflow.CaptureAsync(request, cancellationToken);
             var days = authoritative.RequestDays
                 .OrderBy(x => x.Date)
                 .Select(x => new LeaveRequestDay
@@ -173,7 +191,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
                 OccurredAtUtc = submittedAt,
                 ActorType = LeaveBalanceActorType.User,
                 ActorUserId = identity.UserId,
-                ActorEmployeeId = identity.EmployeeId
+                ActorEmployeeId = replacementActor is null ? identity.EmployeeId : replacementActor.EmployeeId == Guid.Empty ? null : replacementActor.EmployeeId
             };
 
             _db.LeaveRequests.Add(request);
@@ -184,13 +202,13 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
             {
                 if (_compOffService is null)
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                     return Result<LeaveRequestSubmissionResult>.Conflict("Comp-Off accounting is unavailable.");
                 }
                 var compOffReservation = await _compOffService.ReserveAsync(request.Id, identity.EmployeeId, Math.Max(1, (int)Math.Round(authoritative.ChargeableQuantity * 480m)), cancellationToken);
                 if (!compOffReservation.Succeeded)
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                     return Result<LeaveRequestSubmissionResult>.Failure(compOffReservation.Status, compOffReservation.Message, compOffReservation.Errors);
                 }
             }
@@ -198,7 +216,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
             {
                 if (_balanceAccountingService is null)
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                     return Result<LeaveRequestSubmissionResult>.Invalid(
                         "entitlement",
                         $"{LeaveRequestSubmissionErrorCodes.AllocatedBalanceReservationNotReady}: Allocated leave reservation is not configured.");
@@ -217,19 +235,19 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
                         authoritative.StartDate,
                         LeaveBalanceActorType.User,
                         identity.UserId,
-                        identity.EmployeeId,
+                        replacementActor is null ? identity.EmployeeId : replacementActor.EmployeeId == Guid.Empty ? null : replacementActor.EmployeeId,
                         null),
                     cancellationToken);
                 if (!reservation.Succeeded)
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
                     return Result<LeaveRequestSubmissionResult>.Failure(reservation.Status, reservation.Message, reservation.Errors);
                 }
             }
 
             await _db.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            if (_notificationService is not null)
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+            if (transaction is not null && _notificationService is not null)
                 await _notificationService.NotifyAsync(request.Id, LeaveRequestEventType.Submitted, cancellationToken);
 
             return Result<LeaveRequestSubmissionResult>.Success(ToResult(request, days, false));
@@ -237,7 +255,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         catch (DbUpdateConcurrencyException exception)
         {
             _diagnosticObserver?.Invoke(exception);
-            await transaction.RollbackAsync(cancellationToken);
+            if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
             if (IsDeadlock(exception))
             {
                 _db.ClearChangeTracker();
@@ -249,7 +267,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         catch (DbUpdateException exception) when (IsIdempotencyViolation(exception))
         {
             _diagnosticObserver?.Invoke(exception);
-            await transaction.RollbackAsync(cancellationToken);
+            if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
             if (IsDeadlock(exception))
             {
                 _db.ClearChangeTracker();
@@ -268,7 +286,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         catch (DbUpdateException exception)
         {
             _diagnosticObserver?.Invoke(exception);
-            await transaction.RollbackAsync(cancellationToken);
+            if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
             if (IsDeadlock(exception))
             {
                 _db.ClearChangeTracker();
@@ -281,7 +299,7 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
         {
             try
             {
-                await transaction.RollbackAsync(cancellationToken);
+                if (transaction is not null) await transaction.RollbackAsync(cancellationToken);
             }
             finally
             {
@@ -294,12 +312,14 @@ public sealed class LeaveRequestSubmissionService : ILeaveRequestSubmissionServi
 
     private bool IsDeadlock(Exception exception) => _deadlockClassifier?.IsDeadlock(exception) == true;
 
-    private async Task<Result<LeaveRequestValidationResult>> ValidateAsync(
-        LeaveRequestSubmissionInput input,
-        CancellationToken cancellationToken) =>
-        await _validationService.ValidateAsync(
-            new LeaveRequestValidationInput(input.LeaveTypeId, input.StartDate, input.EndDate, input.IdempotencyKey),
-            cancellationToken);
+    private Task<Result<LeaveRequestValidationResult>> ValidateAsync(
+        LeaveRequestSubmissionInput input, RuntimeEmployeeIdentity identity, bool isReplacement, CancellationToken ct)
+    {
+        var validation = new LeaveRequestValidationInput(input.LeaveTypeId, input.StartDate, input.EndDate, input.IdempotencyKey);
+        if (isReplacement)
+            return ((LeaveRequestValidationService)_validationService).ValidateForEmployeeAsync(validation, identity, ct);
+        return _validationService.ValidateAsync(validation, ct);
+    }
 
     private static Result<LeaveRequestSubmissionResult> Convert(Result<LeaveRequestValidationResult> result) =>
         Result<LeaveRequestSubmissionResult>.Failure(result.Status, result.Message, result.Errors);

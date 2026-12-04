@@ -63,6 +63,7 @@ export const MAX_PAGE_SIZE = 100
  * checked — so it is not something a caller can state or mistype.
  */
 export interface LoginRequest {
+  adminSignIn?: boolean
   identifier: string
   password: string
 }
@@ -1139,10 +1140,12 @@ export interface MasterLookup {
   code: string
   name: string
   isActive: boolean
+  parentId?: string | null
 }
 
 /** `DTOs/Masters/MasterLookupQuery.cs`. `parentId` filters hierarchical children. */
 export interface MasterLookupQuery {
   parentId?: string
   isActive?: boolean
+  activeOnly?: boolean
 }

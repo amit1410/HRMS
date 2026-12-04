@@ -20,7 +20,9 @@ public sealed class PasswordRecoveryService(
     ISmsOtpSender smsSender,
     TimeProvider clock,
     IShardContext shardContext,
-    ILogger<PasswordRecoveryService>? logger = null) : IPasswordRecoveryService
+    ILogger<PasswordRecoveryService>? logger = null,
+    PasswordRecoveryQaScope? qaScope = null,
+    ITenantPasswordRecoveryEmailSender? tenantEmailSender = null) : IPasswordRecoveryService
 {
     private const string Generic = "If the account is eligible for password recovery, you can continue with the available verification method.";
     private const string SendGeneric = "If the account is eligible and the selected method is available, a verification code has been sent.";
@@ -44,6 +46,10 @@ public sealed class PasswordRecoveryService(
         var now = clock.GetUtcNow().UtcDateTime;
         foreach (var option in channels)
         {
+            if (option.Channel == PasswordRecoveryChannel.Sms && AllowsRegisteredEmailRecovery &&
+                !await RecoveryUsers().AnyAsync(x => x.Id == user.Id && x.TenantId == user.TenantId, ct))
+                continue;
+
             var destination = option.Channel == PasswordRecoveryChannel.Email
                 ? user.Email
                 : await TrustedMobileAsync(user.Id, user.TenantId, ct);
@@ -67,15 +73,17 @@ public sealed class PasswordRecoveryService(
     {
         var settingsResult = await branding.GetRecoverySettingsAsync(ct);
         if (!settingsResult.Succeeded || settingsResult.Value is not { PasswordRecoveryEnabled: true } settings) return Result<RecoverySendOtpDto>.Invalid("Password recovery is unavailable.");
-        var tenantId = CurrentTenantId;
-        var existing = await db.PasswordResetOtps.IgnoreQueryFilters().Where(x => x.TenantId == tenantId && x.ChallengeIdHash == Hash(challengeId) && (!requestedChannel.HasValue || x.Channel == requestedChannel.Value)).OrderByDescending(x => x.CreatedDate).FirstOrDefaultAsync(ct);
+        if (CurrentTenantId is not Guid tenantId)
+            return Result<RecoverySendOtpDto>.Success(new(challengeId, requestedChannel ?? PasswordRecoveryChannel.Email, string.Empty, null, SendGeneric), SendGeneric);
+        var existing = await RecoveryOtps().Where(x => x.TenantId == tenantId && x.ChallengeIdHash == Hash(challengeId) && (!requestedChannel.HasValue || x.Channel == requestedChannel.Value)).OrderByDescending(x => x.CreatedDate).FirstOrDefaultAsync(ct);
         var channel = requestedChannel ?? existing?.Channel;
         var userId = existing?.UserId;
         if (existing is null)
             return Result<RecoverySendOtpDto>.Success(new(challengeId, requestedChannel ?? PasswordRecoveryChannel.Email, string.Empty, null, SendGeneric), SendGeneric);
         if (userId is not Guid resolvedUserId) return Result<RecoverySendOtpDto>.Invalid("Password recovery is unavailable.");
-        var userRecord = await db.Users.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == resolvedUserId && x.IsActive, ct);
-        if (userRecord is null) return Result<RecoverySendOtpDto>.Success(new(challengeId, channel ?? PasswordRecoveryChannel.Email, string.Empty, null, SendGeneric), SendGeneric);
+        var userRecord = await RecoveryUsers(channel).FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Id == resolvedUserId && x.IsActive, ct);
+        if (userRecord is null || (channel == PasswordRecoveryChannel.Email &&
+            !await EmployeeMailbox.CanDeliverAsync(db, tenantId, userRecord.Id, userRecord.Email, ct))) return Result<RecoverySendOtpDto>.Success(new(challengeId, channel ?? PasswordRecoveryChannel.Email, string.Empty, null, SendGeneric), SendGeneric);
         var destination = channel == PasswordRecoveryChannel.Email ? userRecord.Email : await TrustedMobileAsync(userRecord.Id, userRecord.TenantId, ct);
         if (channel is null || (channel == PasswordRecoveryChannel.Email && !settings.AllowEmailOtp) || (channel == PasswordRecoveryChannel.Sms && !settings.AllowSmsOtp) || string.IsNullOrWhiteSpace(destination)) return Result<RecoverySendOtpDto>.Success(new(challengeId, channel ?? PasswordRecoveryChannel.Email, string.Empty, null, SendGeneric), SendGeneric);
         var now = clock.GetUtcNow().UtcDateTime;
@@ -94,12 +102,12 @@ public sealed class PasswordRecoveryService(
         try
         {
             developmentOtp = channel == PasswordRecoveryChannel.Email
-                ? await emailSender.SendPasswordResetOtpAsync(message, ct)
+                ? await (tenantEmailSender ?? emailSender).SendPasswordResetOtpAsync(message, ct)
                 : await smsSender.SendAsync(message, ct);
         }
         catch (EmailDeliveryException exception) when (!ct.IsCancellationRequested)
         {
-            logger?.LogError(exception, "Password recovery email delivery failed. Kind {FailureKind}, Host {Host}, Port {Port}.", exception.Kind, exception.Host, exception.Port);
+            logger?.LogError("Password recovery email delivery failed. Kind {FailureKind}, Host {Host}, Port {Port}.", exception.Kind, exception.Host, exception.Port);
             return Result<RecoverySendOtpDto>.Unavailable(SendGeneric);
         }
         await db.PasswordResetOtps.IgnoreQueryFilters().Where(x => x.TenantId == row.TenantId && x.ChallengeIdHash == row.ChallengeIdHash && x.Id != row.Id && x.RevokedAtUtc == null).ExecuteUpdateAsync(s => s.SetProperty(x => x.RevokedAtUtc, now), ct);
@@ -109,7 +117,7 @@ public sealed class PasswordRecoveryService(
 
     public async Task<Result<RecoveryVerificationDto>> VerifyOtpAsync(VerifyRecoveryOtpRequest request, CancellationToken ct = default)
     {
-        var row = await db.PasswordResetOtps.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.TenantId == CurrentTenantId && x.ChallengeIdHash == Hash(request.ChallengeId) && x.VerifiedAtUtc == null && x.ConsumedAtUtc == null && x.RevokedAtUtc == null, ct);
+        var row = await RecoveryOtps().FirstOrDefaultAsync(x => x.TenantId == CurrentTenantId && x.ChallengeIdHash == Hash(request.ChallengeId) && x.VerifiedAtUtc == null && x.ConsumedAtUtc == null && x.RevokedAtUtc == null, ct);
         var now = clock.GetUtcNow().UtcDateTime;
         var settings = await branding.GetRecoverySettingsAsync(ct);
         var maxAttempts = settings.Value?.OtpMaxAttempts ?? 5;
@@ -124,11 +132,12 @@ public sealed class PasswordRecoveryService(
 
     public async Task<Result<bool>> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken ct = default)
     {
-        var row = await db.PasswordResetOtps.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.TenantId == CurrentTenantId && x.DestinationHash == Hash(request.ResetToken) && x.VerifiedAtUtc != null && x.ConsumedAtUtc == null && x.RevokedAtUtc == null, ct);
+        var row = await RecoveryOtps().FirstOrDefaultAsync(x => x.TenantId == CurrentTenantId && x.DestinationHash == Hash(request.ResetToken) && x.VerifiedAtUtc != null && x.ConsumedAtUtc == null && x.RevokedAtUtc == null, ct);
         var now = clock.GetUtcNow().UtcDateTime;
         if (row is null || row.ExpiresAtUtc <= now) return Result<bool>.Unauthorized("Password reset is invalid or expired.");
-        var user = await db.Users.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.TenantId == row.TenantId && x.Id == row.UserId && x.IsActive, ct);
-        if (user is null) return Result<bool>.Unauthorized("Password reset is invalid or expired.");
+        var user = await RecoveryUsers(row.Channel).FirstOrDefaultAsync(x => x.TenantId == row.TenantId && x.Id == row.UserId && x.IsActive, ct);
+        if (user is null || (row.Channel == PasswordRecoveryChannel.Email &&
+            !await EmployeeMailbox.CanDeliverAsync(db, row.TenantId, user.Id, user.Email, ct))) return Result<bool>.Unauthorized("Password reset is invalid or expired.");
         user.PasswordHash = hasher.Hash(request.NewPassword); row.ConsumedAtUtc = now;
         await db.RefreshTokens.IgnoreQueryFilters().Where(x => x.TenantId == row.TenantId && x.UserId == row.UserId && x.RevokedAtUtc == null).ExecuteUpdateAsync(s => s.SetProperty(x => x.RevokedAtUtc, now), ct);
         await db.PasswordResetOtps.IgnoreQueryFilters().Where(x => x.TenantId == row.TenantId && x.UserId == row.UserId && x.Id != row.Id && x.ConsumedAtUtc == null).ExecuteUpdateAsync(s => s.SetProperty(x => x.RevokedAtUtc, now), ct);
@@ -153,17 +162,66 @@ public sealed class PasswordRecoveryService(
     {
         var value = identifier.Trim().ToLowerInvariant();
         var modeResult = await branding.GetLoginIdentifierModeAsync(ct);
-        var mode = modeResult.Succeeded ? modeResult.Value : TenantLoginIdentifierMode.EmailOrEmployeeCode;
-        var user = settings is not null && mode is TenantLoginIdentifierMode.EmailOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode
-            ? await db.Users.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.TenantId == CurrentTenantId && x.Email.ToLower() == value, ct) : null;
+        if (!modeResult.Succeeded) return null;
+        var mode = modeResult.Value;
+        var users = settings.AllowEmailOtp ? RecoveryUsers(PasswordRecoveryChannel.Email) : RecoveryUsers();
+        var user = mode is TenantLoginIdentifierMode.EmailOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode
+            ? await users.FirstOrDefaultAsync(x => x.TenantId == CurrentTenantId && x.Email.ToLower() == value, ct) : null;
         if (user is not null) return user;
-        if (settings is not null && mode is TenantLoginIdentifierMode.EmployeeCodeOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode)
-            return await FindByCodeAsync(value, ct);
+        if (mode is TenantLoginIdentifierMode.EmployeeCodeOnly or TenantLoginIdentifierMode.EmailOrEmployeeCode)
+            return await FindByCodeAsync(users, value, ct);
         return null;
     }
 
-    private Task<User?> FindByCodeAsync(string code, CancellationToken ct) => (from link in db.AccountEmployeeCurrentLinks.IgnoreQueryFilters() join employee in db.Employees.IgnoreQueryFilters() on new { link.TenantId, link.EmployeeId } equals new { employee.TenantId, EmployeeId = employee.Id } join user in db.Users.IgnoreQueryFilters() on new { link.TenantId, link.UserId } equals new { user.TenantId, UserId = user.Id } where link.TenantId == CurrentTenantId && employee.EmployeeCode != null && employee.EmployeeCode.ToLower() == code select user).FirstOrDefaultAsync(ct);
-    private async Task<string?> TrustedMobileAsync(Guid userId, Guid tenantId, CancellationToken ct) => await (from link in db.AccountEmployeeCurrentLinks.IgnoreQueryFilters() join employee in db.Employees.IgnoreQueryFilters() on new { link.TenantId, link.EmployeeId } equals new { employee.TenantId, EmployeeId = employee.Id } join contact in db.EmployeeContacts.IgnoreQueryFilters() on new { link.TenantId, link.EmployeeId } equals new { contact.TenantId, EmployeeId = contact.EmployeeId } where link.TenantId == tenantId && link.UserId == userId select contact.OfficialPhone ?? contact.PersonalPhone ?? employee.Phone).FirstOrDefaultAsync(ct);
+    private Task<User?> FindByCodeAsync(IQueryable<User> users, string code, CancellationToken ct) =>
+        (from link in db.AccountEmployeeCurrentLinks.IgnoreQueryFilters()
+         join employee in db.Employees.IgnoreQueryFilters() on new { link.TenantId, link.EmployeeId } equals new { employee.TenantId, EmployeeId = employee.Id }
+         join user in users on new { link.TenantId, link.UserId } equals new { user.TenantId, UserId = user.Id }
+         where link.TenantId == CurrentTenantId && employee.EmployeeCode != null && employee.EmployeeCode.ToLower() == code
+         select user).FirstOrDefaultAsync(ct);
+
+    private Task<string?> TrustedMobileAsync(Guid userId, Guid tenantId, CancellationToken ct) =>
+        (from link in db.AccountEmployeeCurrentLinks.IgnoreQueryFilters()
+         join employee in db.Employees.IgnoreQueryFilters() on new { link.TenantId, link.EmployeeId } equals new { employee.TenantId, EmployeeId = employee.Id }
+         join contact in db.EmployeeContacts.IgnoreQueryFilters() on new { link.TenantId, link.EmployeeId } equals new { contact.TenantId, EmployeeId = contact.EmployeeId }
+         where link.TenantId == tenantId && link.UserId == userId
+         select contact.OfficialPhone ?? contact.PersonalPhone ?? employee.Phone).FirstOrDefaultAsync(ct);
+
+    private IQueryable<User> RecoveryUsers(PasswordRecoveryChannel? channel = null)
+    {
+        var users = db.Users.IgnoreQueryFilters();
+        if (qaScope is null) return users;
+        if (channel == PasswordRecoveryChannel.Email && AllowsRegisteredEmailRecovery)
+            return users.Where(user => user.IsActive && user.Email != "");
+
+        if (qaScope.UserId is not Guid userId) return users.Where(_ => false);
+
+        var qaUsers = users.Where(user => user.Id == userId && user.IsActive);
+        var registeredEmail = qaScope.RegisteredEmail?.Trim().ToLowerInvariant();
+        return string.IsNullOrEmpty(registeredEmail)
+            ? qaUsers.Where(user => user.Email.EndsWith("@example.invalid"))
+            : qaUsers.Where(user => user.Email.ToLower() == registeredEmail);
+    }
+
+    private IQueryable<PasswordResetOtp> RecoveryOtps()
+    {
+        var otps = db.PasswordResetOtps.IgnoreQueryFilters();
+        if (qaScope is null) return otps;
+
+        // Only the explicitly enabled tenant can use ordinary registered email challenges.
+        var users = RecoveryUsers();
+        if (AllowsRegisteredEmailRecovery)
+        {
+            var emailUsers = RecoveryUsers(PasswordRecoveryChannel.Email);
+            return otps.Where(otp => users.Any(user => user.TenantId == otp.TenantId && user.Id == otp.UserId) ||
+                (otp.Channel == PasswordRecoveryChannel.Email &&
+                 emailUsers.Any(user => user.TenantId == otp.TenantId && user.Id == otp.UserId)));
+        }
+        return otps.Where(otp => users.Any(user => user.TenantId == otp.TenantId && user.Id == otp.UserId));
+    }
+    private bool AllowsRegisteredEmailRecovery =>
+        qaScope?.RealEmailTenantCode is { Length: > 0 } code &&
+        string.Equals(shardContext.Current?.TenantCode, code, StringComparison.Ordinal);
     private static string Token() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
     private static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     private static string MaskEmail(string value) { var p = value.Split('@'); return p.Length != 2 ? "***" : $"{(p[0].Length > 1 ? p[0][..1] : "*")}***{p[0][^1]}@{p[1]}"; }

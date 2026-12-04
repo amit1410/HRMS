@@ -1,3 +1,4 @@
+using HRMS.Application.DTOs.Employees;
 using HRMS.Application.Services;
 using HRMS.Domain.Authorization;
 using HRMS.Domain.Entities;
@@ -12,6 +13,51 @@ namespace HRMS.Tests;
 
 public sealed class ManagerRoleProvisioningServiceTests
 {
+    [Fact]
+    public async Task Supervisor_save_establishes_today_manager_and_grants_access_without_rewriting_past_or_future()
+    {
+        using var fixture = await OrganizationTestHarness.CreateAsync();
+        var tenantId = SeedData.TenantIds.Demo01;
+        var managerId = Guid.NewGuid();
+        var employeeId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var today = DateOnly.FromDateTime(fixture.Clock.GetUtcNow().UtcDateTime);
+        var future = today.AddDays(7);
+        await using (var db = fixture.CreateContext())
+        {
+            db.Users.Add(new User { Id = userId, TenantId = tenantId, Email = "supervisor-manager@test.invalid", FirstName = "Test", LastName = "Manager", PasswordHash = "test", IsActive = true });
+            db.Employees.AddRange(
+                new Employee { Id = managerId, TenantId = tenantId, EmployeeCode = "SUP-MGR", FirstName = "Test", LastName = "Manager", Email = "sup-mgr@test.invalid", DateOfJoining = today.AddDays(-20), Status = EmployeeStatus.Active },
+                new Employee { Id = employeeId, TenantId = tenantId, EmployeeCode = "SUP-EMP", FirstName = "Test", LastName = "Employee", Email = "sup-emp@test.invalid", DateOfJoining = today.AddDays(-20), Status = EmployeeStatus.Active });
+            AddAccountEmployeeLink(db, tenantId, userId, managerId, "supervisor-save-role");
+            AddActiveEmployment(db, tenantId, managerId, effectiveFrom: today.AddDays(-20));
+            AddActiveEmployment(db, tenantId, employeeId, effectiveFrom: today.AddDays(-20), effectiveTo: future.AddDays(-1));
+            AddActiveEmployment(db, tenantId, employeeId, effectiveFrom: future);
+            await db.SaveChangesAsync();
+        }
+
+        var result = await fixture.Supervisors().UpsertAsync(employeeId, new EmployeeSupervisorRequest { L1ManagerId = managerId });
+        Assert.True(result.Succeeded, result.Message);
+
+        await using var verify = fixture.CreateContext();
+        var history = await verify.EmployeeEmploymentHistory.Where(x => x.EmployeeId == employeeId).OrderBy(x => x.EffectiveFrom).ToListAsync();
+        Assert.Equal(3, history.Count);
+        Assert.Null(history[0].ManagerId);
+        Assert.Equal(today.AddDays(-1), history[0].EffectiveTo);
+        Assert.Equal(today, history[1].EffectiveFrom);
+        Assert.Equal(managerId, history[1].ManagerId);
+        Assert.Equal(future.AddDays(-1), history[1].EffectiveTo);
+        Assert.Equal(future, history[2].EffectiveFrom);
+        Assert.Null(history[2].ManagerId);
+        var assignment = await verify.UserRoles.SingleAsync(x => x.UserId == userId && x.RoleId == SeedData.RoleId(RoleNames.Manager));
+        Assert.True(await verify.UserRoleAssignmentEvents.AnyAsync(x => x.AssignmentId == assignment.Id));
+
+        fixture.Clock.Now = new DateTimeOffset(future.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+        var supervisor = await fixture.Supervisors().GetAsync(employeeId);
+        Assert.True(supervisor.Succeeded, supervisor.Message);
+        Assert.Null(supervisor.Value!.L1ManagerId);
+    }
+
     [Fact]
     public async Task Existing_effective_reporting_relationship_missing_manager_assignment_is_reconciled()
     {

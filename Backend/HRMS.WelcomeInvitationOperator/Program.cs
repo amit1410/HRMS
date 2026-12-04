@@ -1,7 +1,6 @@
 using HRMS.Application;
 using HRMS.Application.Abstractions;
 using HRMS.Domain.Enums;
-using HRMS.Domain.Entities;
 using HRMS.Infrastructure;
 using HRMS.Infrastructure.Persistence;
 using HRMS.Infrastructure.Persistence.Catalog;
@@ -38,14 +37,16 @@ internal static class Operator
             using var host = BuildHost(startupConfiguration, Environments.Production, readOnlyPreview: a.Command == "preview");
 
             // Catalog resolution is read-only and mirrors MigrationHost's trusted allowlist plus exact row checks.
-            Tenant tenant;
+            ShardDescriptor descriptor;
             await using (var catalog = host.Services.GetRequiredService<IServiceScopeFactory>().CreateAsyncScope())
             {
                 var db = catalog.ServiceProvider.GetRequiredService<HrmsCatalogDbContext>();
-                tenant = await db.Tenants.AsNoTracking().SingleAsync(x => x.Id == tenantId);
-                if (tenant.TenantCode != code || tenant.ShardKey != shardKey || tenant.Status != TenantStatus.Active) throw new InvalidOperationException("Catalog tenant identity or active status does not match supplied target.");
+                descriptor = await db.Tenants.AsNoTracking()
+                    .Where(x => x.Id == tenantId)
+                    .Select(x => new ShardDescriptor(x.Id, x.TenantCode, x.Host, x.ShardKey, x.Status, x.DatabaseProvider))
+                    .SingleAsync();
+                if (descriptor.TenantCode != code || descriptor.ShardKey != shardKey || descriptor.Status != TenantStatus.Active) throw new InvalidOperationException("Catalog tenant identity or active status does not match supplied target.");
             }
-            var descriptor = new ShardDescriptor(tenant.Id, tenant.TenantCode, tenant.Host, tenant.ShardKey, tenant.Status, tenant.DatabaseProvider);
             await using var scope = host.Services.CreateAsyncScope();
             scope.ServiceProvider.GetRequiredService<IShardContext>().Use(descriptor);
             scope.ServiceProvider.GetRequiredService<ITenantExecutionContext>().Use(tenantId);
@@ -53,7 +54,7 @@ internal static class Operator
             var actualDatabase = tenantDb.Database.GetDbConnection().Database;
             if (!string.Equals(actualDatabase, database, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Tenant physical database mismatch.");
             var actualProvider = tenantDb.Database.ProviderName ?? "";
-            var providerMatches = tenant.DatabaseProvider switch
+            var providerMatches = descriptor.DatabaseProvider switch
             {
                 DatabaseProviderType.SqlServer => actualProvider.Contains("SqlServer", StringComparison.OrdinalIgnoreCase),
                 DatabaseProviderType.MySql => actualProvider.Contains("MySql", StringComparison.OrdinalIgnoreCase),
@@ -65,7 +66,7 @@ internal static class Operator
             {
                 var result = await processor.PreviewBatchAsync(tenantId, batchId);
                 scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("WelcomeInvitationOperator").LogInformation("Operator invitation batch previewed TenantCode={TenantCode} TenantId={TenantId} Shard={Shard} Database={Database} BatchId={BatchId} Eligible={EligibleCount} Excluded={ExcludedCount} Outcome={Outcome}", code, tenantId, shardKey, database, batchId, result.EligibleCount, result.Excluded.Count, "ReadOnlyPreview");
-                Console.WriteLine($"tenant={tenant.TenantCode} ({tenant.Id}) shard={tenant.ShardKey} database={actualDatabase}\nbatch={batchId}\neligible={result.EligibleCount}");
+                Console.WriteLine($"tenant={descriptor.TenantCode} ({descriptor.TenantId}) shard={descriptor.ShardKey} database={actualDatabase}\nbatch={batchId}\neligible={result.EligibleCount}");
                 foreach (var row in result.Eligible) Console.WriteLine($"eligible {row.AttemptId} {row.MaskedRecipient} {row.Status}");
                 foreach (var row in result.Excluded) Console.WriteLine($"excluded {row.AttemptId} {row.MaskedRecipient} reason={row.Reason}");
                 return 0;

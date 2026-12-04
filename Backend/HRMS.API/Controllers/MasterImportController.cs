@@ -26,7 +26,7 @@ public sealed class MasterImportController : ControllerBase
     [HttpPost("{kind}/validate")]
     [HasPermission(Permissions.Geography.Manage)]
     [RequestSizeLimit(5 * 1024 * 1024)]
-    public async Task<ActionResult<ApiResponse<MasterImportPreview>>> Validate(string kind, [FromForm] IFormFile? file, [FromForm] MasterImportMode mode = MasterImportMode.CreateOnly, CancellationToken ct = default)
+    public async Task<ActionResult<ApiResponse<MasterImportPreview>>> Validate(string kind, IFormFile? file, [FromForm] MasterImportMode mode = MasterImportMode.CreateOnly, CancellationToken ct = default)
     {
         if (file is null || file.Length == 0) return BadRequest(ApiResponse<MasterImportPreview>.Fail("Select a non-empty CSV file."));
         await using var stream = file.OpenReadStream();

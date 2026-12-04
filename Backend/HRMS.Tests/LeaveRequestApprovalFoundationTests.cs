@@ -7,11 +7,57 @@ using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence;
 using HRMS.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HRMS.Tests;
 
 public sealed class LeaveRequestApprovalFoundationTests
 {
+    [Fact]
+    public async Task Linked_manager_sees_and_rejects_only_their_direct_reports_pending_request()
+    {
+        using var fixture = await ApprovalFixture.CreateAsync();
+        await fixture.ConfigureEffectiveManagersAsync();
+        var day = new DateOnly(2026, 9, 14);
+        var (inbox, actions) = fixture.EffectiveServices(fixture.ManagerUserId, day);
+        var (unrelatedInbox, unrelatedActions) = fixture.EffectiveServices(fixture.NewManagerUserId, day);
+
+        Assert.Equal(fixture.RequestId, Assert.Single((await inbox.GetInboxAsync(1, 25)).Value!.Items).RequestId);
+        Assert.True((await inbox.GetByIdAsync(fixture.RequestId)).Succeeded);
+        Assert.Empty((await unrelatedInbox.GetInboxAsync(1, 25)).Value!.Items);
+        Assert.Equal(ResultStatus.NotFound, (await unrelatedInbox.GetByIdAsync(fixture.RequestId)).Status);
+        Assert.Equal(ResultStatus.Forbidden, (await unrelatedActions.ApproveAsync(fixture.RequestId)).Status);
+        Assert.Equal(ResultStatus.NotFound, (await inbox.GetByIdAsync(fixture.OtherTenantRequestId)).Status);
+
+        Assert.True((await actions.RejectAsync(fixture.RequestId)).Succeeded);
+        Assert.Empty((await inbox.GetInboxAsync(1, 25)).Value!.Items);
+        Assert.Equal(LeaveRequestStatus.Rejected, (await fixture.ReadRequestAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Scheduled_manager_change_transfers_the_same_pending_request_on_its_effective_date()
+    {
+        using var fixture = await ApprovalFixture.CreateAsync();
+        var effectiveFrom = new DateOnly(2026, 9, 15);
+        await fixture.ConfigureEffectiveManagersAsync(effectiveFrom);
+
+        var (oldInboxBefore, _) = fixture.EffectiveServices(fixture.ManagerUserId, effectiveFrom.AddDays(-1));
+        var (newInboxBefore, _) = fixture.EffectiveServices(fixture.NewManagerUserId, effectiveFrom.AddDays(-1));
+        Assert.Single((await oldInboxBefore.GetInboxAsync(1, 25)).Value!.Items);
+        Assert.False((await fixture.ReconcileNewManagerAsync(effectiveFrom.AddDays(-1))).AssignmentCreated);
+        Assert.Equal(ResultStatus.Forbidden, (await newInboxBefore.GetInboxAsync(1, 25)).Status);
+        Assert.True((await fixture.ReconcileNewManagerAsync(effectiveFrom)).AssignmentCreated);
+
+        var (oldInbox, oldActions) = fixture.EffectiveServices(fixture.ManagerUserId, effectiveFrom);
+        var (newInbox, newActions) = fixture.EffectiveServices(fixture.NewManagerUserId, effectiveFrom);
+        Assert.Empty((await oldInbox.GetInboxAsync(1, 25)).Value!.Items);
+        Assert.Equal(ResultStatus.NotFound, (await oldInbox.GetByIdAsync(fixture.RequestId)).Status);
+        Assert.Equal(ResultStatus.Forbidden, (await oldActions.RejectAsync(fixture.RequestId)).Status);
+        Assert.Equal(fixture.RequestId, Assert.Single((await newInbox.GetInboxAsync(1, 25)).Value!.Items).RequestId);
+        Assert.True((await newInbox.GetByIdAsync(fixture.RequestId)).Succeeded);
+        Assert.True((await newActions.ApproveAsync(fixture.RequestId)).Succeeded);
+    }
+
     [Fact]
     public async Task Current_manager_with_permission_can_approve_and_event_captures_actor()
     {
@@ -173,6 +219,65 @@ public sealed class LeaveRequestApprovalFoundationTests
         {
             await using var context = _database.CreateContext(new TestTenantContext(TenantId));
             return await context.LeaveRequests.Include(x => x.Events).SingleAsync(x => x.Id == RequestId);
+        }
+
+        public (LeaveApprovalReadService Inbox, LeaveRequestApprovalService Actions) EffectiveServices(Guid userId, DateOnly date)
+        {
+            var tenant = new TestTenantContext(TenantId, userId);
+            var db = _database.CreateContext(tenant);
+            _contexts.Add(db);
+            var clock = new FixedClock(new DateTimeOffset(date.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero));
+            var identity = new EmployeeIdentityResolver(db, tenant);
+            var manager = new EmployeeManagerResolver(db, tenant, clock);
+            var authorization = new LeaveAuthorizationService(db, tenant, identity, new EmployeeAccessScopeService(db, tenant), manager);
+            return (new(db, identity, manager, clock, authorization), new(db, identity, manager, Lock, clock, authorization: authorization));
+        }
+
+        public async Task<ManagerAccessReconciliationResult> ReconcileNewManagerAsync(DateOnly date)
+        {
+            await using var db = _database.CreateContext(new TestTenantContext(TenantId));
+            var clock = new FixedClock(new DateTimeOffset(date.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero));
+            var provisioning = new ManagerRoleProvisioningService(db, NullLogger<ManagerRoleProvisioningService>.Instance, clock);
+            var reconciliation = await provisioning.ReconcileManagerAccessAsync(TenantId, NewManagerEmployeeId);
+            await db.SaveChangesAsync();
+            return reconciliation;
+        }
+
+        public async Task ConfigureEffectiveManagersAsync(DateOnly? changeDate = null)
+        {
+            await using var db = _database.CreateContext(new TestTenantContext(TenantId));
+            (await db.Roles.SingleAsync(x => x.Id == 900)).Name = RoleNames.Manager;
+            var employee = await db.Employees.SingleAsync(x => x.Id == RequesterEmployeeId);
+            employee.ReportingManagerId = ManagerEmployeeId;
+            db.EmployeeSupervisors.Add(new EmployeeSupervisor { TenantId = TenantId, EmployeeId = employee.Id, L1ManagerId = ManagerEmployeeId });
+
+            foreach (var (userId, employeeId) in new[] { (ManagerUserId, ManagerEmployeeId), (NewManagerUserId, NewManagerEmployeeId) })
+            {
+                var linkId = Guid.NewGuid();
+                db.AccountEmployeeLinkEvents.Add(new AccountEmployeeLinkEvent
+                {
+                    Id = linkId, TenantId = TenantId, SubjectUserId = userId, ActorUserId = userId,
+                    Sequence = 1, Operation = "Link", NewLinkId = linkId, AfterEmployeeId = employeeId,
+                    Reason = "Approval test", CorrelationId = linkId.ToString()
+                });
+                db.AccountEmployeeCurrentLinks.Add(new AccountEmployeeCurrentLink
+                    { TenantId = TenantId, UserId = userId, EmployeeId = employeeId, LinkId = linkId });
+            }
+
+            db.EmployeeEmploymentHistory.Add(new EmployeeEmploymentHistory
+                { TenantId = TenantId, EmployeeId = NewManagerEmployeeId, EffectiveFrom = new(2020, 1, 1), EmploymentStatus = EmployeeStatus.Active });
+            if (changeDate is DateOnly start)
+            {
+                db.UserRoles.Remove(await db.UserRoles.SingleAsync(x => x.UserId == NewManagerUserId));
+                var current = await db.EmployeeEmploymentHistory.SingleAsync(x => x.EmployeeId == RequesterEmployeeId);
+                current.EffectiveTo = start.AddDays(-1);
+                db.EmployeeEmploymentHistory.Add(new EmployeeEmploymentHistory
+                {
+                    TenantId = TenantId, EmployeeId = RequesterEmployeeId, EffectiveFrom = start,
+                    ManagerId = NewManagerEmployeeId, EmploymentStatus = EmployeeStatus.Active, ChangeReason = EmploymentChangeReason.ManagerChange
+                });
+            }
+            await db.SaveChangesAsync();
         }
 
         private async Task SeedAsync(bool grantPermission)

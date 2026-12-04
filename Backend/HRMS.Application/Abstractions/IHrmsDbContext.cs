@@ -20,6 +20,7 @@ namespace HRMS.Application.Abstractions;
 /// </summary>
 public interface IHrmsDbContext
 {
+    bool SupportsTenantRoles => true;
     bool IsMySql { get; }
     DbSet<Tenant> Tenants { get; }
     DbSet<User> Users { get; }
@@ -43,6 +44,7 @@ public interface IHrmsDbContext
     DbSet<Country> Countries { get; }
     DbSet<State> States { get; }
     DbSet<City> Cities { get; }
+    Task<bool> RequiresUniqueOfficialEmailAsync(Guid tenantId, CancellationToken ct);
     DbSet<Employee> Employees { get; }
 
     // Organizational hierarchy masters
@@ -163,6 +165,10 @@ public interface IHrmsDbContext
     DbSet<LeaveAccrualOccurrence> LeaveAccrualOccurrences { get; }
     DbSet<LeavePeriodCloseOccurrence> LeavePeriodCloseOccurrences { get; }
     DbSet<LeaveRequest> LeaveRequests { get; }
+    DbSet<LeaveWorkflowVersion> LeaveWorkflowVersions { get; }
+    DbSet<LeaveWorkflowAssignment> LeaveWorkflowAssignments { get; }
+    DbSet<LeaveRequestApprovalStep> LeaveRequestApprovalSteps { get; }
+    DbSet<LeaveWorkflowAudit> LeaveWorkflowAudits { get; }
     DbSet<LeaveRequestDay> LeaveRequestDays { get; }
     DbSet<LeaveRequestEvent> LeaveRequestEvents { get; }
     DbSet<LeaveReminderDelivery> LeaveReminderDeliveries { get; }

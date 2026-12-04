@@ -12,6 +12,7 @@ import { PageHeader } from '../../components/PageHeader.tsx'
 import { Spinner } from '../../components/Spinner.tsx'
 import { useApiQuery } from '../../hooks/useApiQuery.ts'
 import { formatDate, formatDateTime as formatListDateTime } from '../../lib/format.ts'
+import { LeaveWorkflowTimeline } from './LeaveWorkflowTimeline.tsx'
 
 const statusLabels: Record<LeaveRequestStatus, string> = {
   PendingApproval: 'Pending Approval',
@@ -114,6 +115,7 @@ export function MyLeaveRequestDetailPage() {
     {actionError && <Notice tone="error">{actionError}</Notice>}
     {canCancel && <div className="page-actions"><button type="button" className="button button-primary" disabled={action !== null} onClick={() => void cancel()}>{action === 'cancel' ? 'Cancelling…' : 'Cancel'}</button></div>}
     <RequestSummary detail={detail} />
+    <LeaveWorkflowTimeline steps={detail.approvalSteps} />
     <Card title="Request Days"><div className="table-wrap"><table className="data-table"><caption className="sr-only">Request Days</caption><thead><tr><th>Date</th><th>Requested</th><th>Chargeable</th><th>Classification</th><th>Reason</th></tr></thead><tbody>{detail.requestDays.map(day => <tr key={day.date}><td>{day.date}</td><td>{day.requestedQuantity}</td><td>{day.chargeableQuantity}</td><td>{day.dayClassification ?? '—'}</td><td>{day.calculationReason ?? '—'}</td></tr>)}</tbody></table></div></Card>
     <Card title="History"><ul>{detail.events.map((event, index) => <li key={`${event.occurredAtUtc}-${index}`}>{event.eventType} — {formatDateTime(event.occurredAtUtc)}</li>)}</ul></Card>
     {canWithdraw && <div className="page-actions"><button type="button" className="button button-primary" disabled={action !== null} onClick={() => void withdraw()}>{action === 'withdraw' ? 'Withdrawing…' : 'Withdraw'}</button></div>}

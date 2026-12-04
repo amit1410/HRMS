@@ -70,6 +70,12 @@ public sealed class TenantShardResolver : ITenantShardResolver
         return resolved;
     }
 
+    internal static void Invalidate(IMemoryCache cache, string host)
+    {
+        if (Normalize(host) is { } normalized)
+            cache.Remove(CacheKeyPrefix + normalized);
+    }
+
     /// <summary>
     /// The comparable form of a host, or null when no stored host could possibly equal it.
     /// </summary>

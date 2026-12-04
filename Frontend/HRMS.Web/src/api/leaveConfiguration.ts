@@ -126,9 +126,15 @@ export interface LeavePolicyVersionUpdateRequest { effectiveFrom: string; effect
 export interface LeaveTypeSelection { id: string; code: string; name: string; isActive: boolean }
 export interface LeaveTypeSelectionRequest { leaveTypeIds: string[]; concurrencyToken?: string | null }
 
+export type LeaveApplicabilityField = 'holdingCompanyId' | 'lobId' | 'organisationId' | 'departmentId' | 'subDepartmentId' |
+  'sectionId' | 'subSectionId' | 'functionId' | 'subFunctionId' | 'gradeId' | 'designationId' | 'employeeTypeId' |
+  'countryLocationId' | 'workLocationId' | 'costCenterId'
+export type LeaveApplicabilitySelections = Partial<Record<LeaveApplicabilityField, string[]>>
+
 export interface LeaveApplicabilityGroup {
   id: string
   gender?: string | null
+  selectedValues?: LeaveApplicabilitySelections | null
   holdingCompanyId?: string | null
   lobId?: string | null
   organisationId?: string | null
@@ -148,9 +154,15 @@ export interface LeaveApplicabilityGroup {
 
 export type LeaveApplicabilityGroupRequest = Omit<LeaveApplicabilityGroup, 'id' | 'gender'> & { gender?: string | null }
 export interface LeaveApplicabilityRequest { groups: LeaveApplicabilityGroupRequest[]; concurrencyToken?: string | null }
+
+export function isUnrestrictedApplicability(group: LeaveApplicabilityGroup) {
+  return !group.gender && (group.selectedValues
+    ? !Object.values(group.selectedValues).some(values => values.length > 0)
+    : !Object.entries(group).some(([key, value]) => key.endsWith('Id') && value))
+}
 export interface LeavePolicyValidation { isValid: boolean; errors: ValidationError[]; warnings: string[] }
 
-export interface LeavePolicyEditor { policy: LeavePolicy; currentVersion?: LeavePolicyVersion | null; leaveTypes: LeaveTypeSelection[]; applicabilityGroups: LeaveApplicabilityGroup[] }
+export interface LeavePolicyEditor { policy: LeavePolicy; currentVersion?: LeavePolicyVersion | null; leaveTypes: LeaveTypeSelection[]; applicabilityGroups: LeaveApplicabilityGroup[]; supportsMultiSelectApplicability?: boolean }
 export interface LeavePolicyTestRequest { employeeId: string; leaveTypeId: string; date: string }
 export interface LeavePolicyTestCandidate { policyId: string; policyCode: string; policyName: string; policyVersionId: string; versionNumber: number; status: LeavePolicyVersionStatus; effectiveFrom: string; effectiveTo?: string | null; priority: number; specificity: number; isWinner: boolean }
 export interface LeavePolicyTest { employeeId: string; leaveTypeId: string; leaveTypeCode: string; leaveTypeName: string; policyId: string; policyCode: string; policyName: string; policyVersionId: string; versionNumber: number; status: LeavePolicyVersionStatus; effectiveFrom: string; effectiveTo?: string | null; priority: number; specificity: number; reason: string; partialDayMode: PartialDayMode; eligibilityMode: EligibilityMode; probationMode: ProbationMode; noticePeriodMode: NoticePeriodMode; sandwichMode?: SandwichMode; holidayTreatment?: HolidayTreatment; weekOffTreatment?: WeekOffTreatment; competingPolicies: LeavePolicyTestCandidate[] }

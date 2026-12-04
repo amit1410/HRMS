@@ -11,12 +11,10 @@ public class RoleConfiguration : IEntityTypeConfiguration<Role>
         builder.ToTable("Roles");
         builder.HasKey(r => r.Id);
 
-        // Roles are a small, stable, seeded reference set with explicit ids.
+        // Built-in roles use stable seed IDs. Custom roles allocate IDs outside that range.
         builder.Property(r => r.Id).ValueGeneratedNever();
         builder.Property(r => r.Name).IsRequired().HasMaxLength(50);
         builder.Property(r => r.Description).HasMaxLength(250);
-
-        builder.HasIndex(r => r.Name).IsUnique();
 
         builder.HasMany(r => r.RolePermissions)
             .WithOne(rp => rp.Role)

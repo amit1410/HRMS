@@ -148,7 +148,8 @@ public class EmployeeContactService : IEmployeeContactService
     private async Task<bool> OfficialEmailIsInUseAsync(
         Guid employeeId, string officialEmail, CancellationToken cancellationToken)
     {
-        var normalizedEmail = officialEmail.ToLower();
+        if (!await _db.RequiresUniqueOfficialEmailAsync(_tenantContext.TenantId!.Value, cancellationToken)) return false;
+        var normalizedEmail = officialEmail.Trim().ToLowerInvariant();
         return await _db.Employees.AsNoTracking()
             .AnyAsync(e => e.Id != employeeId && e.Email.ToLower() == normalizedEmail, cancellationToken);
     }

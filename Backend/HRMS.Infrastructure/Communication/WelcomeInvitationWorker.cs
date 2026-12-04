@@ -19,6 +19,9 @@ public sealed class WelcomeInvitationWorker(IServiceScopeFactory scopes, Welcome
             return;
         }
 
+        logger.LogInformation("Welcome invitation worker scope. TargetTenantCode={TargetTenantCode} TargetAttemptId={TargetAttemptId} RequestedFromUtc={RequestedFromUtc}.",
+            options.TargetTenantCode, options.TargetAttemptId, options.RequestedFromUtc);
+
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
         try
         {
@@ -55,8 +58,9 @@ public sealed class WelcomeInvitationWorker(IServiceScopeFactory scopes, Welcome
         var tenants = await catalogScope.ServiceProvider.GetRequiredService<IHrmsCatalogDbContext>().Tenants.AsNoTracking()
             .Where(x => x.Status == Domain.Enums.TenantStatus.Active)
             .Select(x => new ShardDescriptor(x.Id, x.TenantCode, x.Host, x.ShardKey, x.Status, x.DatabaseProvider)).ToListAsync(ct);
-        var web1Included = tenants.Any(x => string.Equals(x.TenantCode, "WEB1", StringComparison.OrdinalIgnoreCase));
-        logger.LogInformation("Welcome invitation worker discovered active tenants. CycleId={CycleId} ActiveTenantCount={ActiveTenantCount} WEB1Included={WEB1Included}.", cycleId, tenants.Count, web1Included);
+        if (options.TargetTenantCode is { Length: > 0 } target)
+            tenants.RemoveAll(x => !string.Equals(x.TenantCode, target, StringComparison.OrdinalIgnoreCase));
+        logger.LogInformation("Welcome invitation worker discovered active tenants. CycleId={CycleId} SelectedTenantCount={SelectedTenantCount}.", cycleId, tenants.Count);
         foreach (var tenant in tenants)
         {
             try
@@ -64,6 +68,7 @@ public sealed class WelcomeInvitationWorker(IServiceScopeFactory scopes, Welcome
                 await using var scope = scopes.CreateAsyncScope();
                 scope.ServiceProvider.GetRequiredService<IShardContext>().Use(tenant);
                 scope.ServiceProvider.GetRequiredService<ITenantExecutionContext>().Use(tenant.TenantId);
+                logger.LogDebug("Welcome invitation worker selected tenant {TenantCode} on shard {ShardKey}.", tenant.TenantCode, tenant.ShardKey);
                 await scope.ServiceProvider.GetRequiredService<IWelcomeInvitationProcessor>().ProcessAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

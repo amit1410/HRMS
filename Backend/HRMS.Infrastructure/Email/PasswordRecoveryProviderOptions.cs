@@ -7,6 +7,8 @@ public sealed class PasswordRecoveryProviderOptions
     public const string SectionName = "PasswordRecoveryProviders";
 
     public string EmailProvider { get; init; } = "Fake";
+    public string? TenantEmailProvider { get; init; }
+    public string EffectiveTenantEmailProvider => TenantEmailProvider ?? EmailProvider;
 
     public string SmsProvider { get; init; } = "Fake";
 
@@ -18,6 +20,7 @@ public sealed class PasswordRecoveryProviderOptions
             EmailProvider = configuration["Email:Provider"]
                 ?? section["EmailProvider"]
                 ?? (isDevelopment ? "Fake" : "Smtp"),
+            TenantEmailProvider = section["TenantEmailProvider"],
             SmsProvider = configuration["Sms:Provider"]
                 ?? section["SmsProvider"]
                 ?? (isDevelopment ? "Fake" : "Msg91")
@@ -29,10 +32,13 @@ public sealed class PasswordRecoveryProviderOptions
         if (!IsOneOf(EmailProvider, "Fake", "Smtp"))
             throw new InvalidOperationException("PasswordRecoveryProviders:EmailProvider must be Fake or Smtp.");
 
+        if (!IsOneOf(EffectiveTenantEmailProvider, "Fake", "Smtp"))
+            throw new InvalidOperationException("PasswordRecoveryProviders:TenantEmailProvider must be Fake or Smtp.");
+
         if (!IsOneOf(SmsProvider, "Fake", "Msg91"))
             throw new InvalidOperationException("PasswordRecoveryProviders:SmsProvider must be Fake or Msg91.");
 
-        if (string.Equals(EmailProvider, "Smtp", StringComparison.OrdinalIgnoreCase))
+        if (IsOneOf(EmailProvider, "Smtp") || IsOneOf(EffectiveTenantEmailProvider, "Smtp"))
         {
             var host = Value(configuration, "Email:Smtp:Host", "Email:SmtpHost");
             var port = Value(configuration, "Email:Smtp:Port", "Email:SmtpPort");

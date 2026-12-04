@@ -14,6 +14,65 @@ namespace HRMS.Tests;
 public sealed class WelcomeInvitationServiceTests
 {
     [Fact]
+    public async Task Confirmed_send_persists_only_eligible_tenant_attempts_and_replays_the_same_batch()
+    {
+        using var store = new SqliteInMemoryDatabase();
+        var tenant = Guid.NewGuid();
+        var caller = Guid.NewGuid();
+        var first = NewEmployee(tenant, "QA1", "Test", "One");
+        var second = NewEmployee(tenant, "QA2", "Test", "Two");
+        var missingAddress = NewEmployee(tenant, "QA3", "Test", "Three");
+        missingAddress.Email = "";
+        var otherTenant = NewEmployee(Guid.NewGuid(), "QA4", "Test", "Four");
+        await SeedAsync(store, tenant, [first, second, missingAddress], [], [], [], []);
+        await SeedAsync(store, otherTenant.TenantId, [otherTenant], [], [], [], []);
+        var tenantContext = new TestTenantContext(tenant, caller);
+        await using var db = store.CreateContext(tenantContext);
+        var now = new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero);
+        var service = new WelcomeInvitationService(db, tenantContext, null!, new FixedClock(now));
+        var cancellation = TestContext.Current.CancellationToken;
+        var before = await EmployeeSnapshotAsync();
+        var request = new WelcomeInvitationSelectionRequest
+        {
+            EmployeeIds = [first.Id, second.Id, missingAddress.Id, otherTenant.Id, first.Id],
+            Confirmed = true,
+            IdempotencyKey = "welcome-qa-replay",
+        };
+
+        var preview = await service.PreviewAsync(request, cancellation);
+        Assert.True(preview.Succeeded);
+        Assert.Equal(2, preview.Value!.EligibleCount);
+        var sent = await service.SendAsync(request, cancellation);
+        Assert.True(sent.Succeeded);
+        Assert.Equal(4, sent.Value!.TotalRequested);
+        Assert.Equal(2, sent.Value.Accepted);
+        Assert.Equal(2, sent.Value.Rejected);
+        var replay = await service.SendAsync(request, cancellation);
+        Assert.True(replay.Succeeded);
+        Assert.Equal(sent.Value.BatchId, replay.Value!.BatchId);
+
+        var batch = Assert.Single(await db.WelcomeInvitationBatches.IgnoreQueryFilters().AsNoTracking().ToListAsync(cancellation));
+        var attempts = await db.WelcomeInvitationAttempts.IgnoreQueryFilters().AsNoTracking().ToListAsync(cancellation);
+        Assert.Equal(new[] { first.Id, second.Id }.Order(), attempts.Select(x => x.EmployeeId).Order());
+        Assert.All(attempts, attempt =>
+        {
+            Assert.Equal(tenant, attempt.TenantId);
+            Assert.Equal(batch.Id, attempt.BatchId);
+            Assert.Equal(caller, attempt.RequestedByUserId);
+            Assert.Equal(batch.CorrelationId, attempt.CorrelationId);
+            Assert.Equal(WelcomeInvitationStatus.Queued, attempt.DeliveryStatus);
+            Assert.Equal(now.UtcDateTime, attempt.NextAttemptAtUtc);
+            Assert.EndsWith("@example.test", attempt.RecipientEmailSnapshot);
+        });
+        Assert.Equal(before, await EmployeeSnapshotAsync());
+
+        async Task<string[]> EmployeeSnapshotAsync() =>
+            await db.Employees.IgnoreQueryFilters().AsNoTracking().OrderBy(x => x.Id)
+                .Select(x => x.EmployeeCode + ":" + x.FirstName + ":" + x.LastName + ":" + x.Email)
+                .ToArrayAsync(cancellation);
+    }
+
+    [Fact]
     public async Task List_enriches_invitation_and_employee_data_and_calculates_statuses()
     {
         using var store = new SqliteInMemoryDatabase();

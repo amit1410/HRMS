@@ -21,6 +21,9 @@ namespace HRMS.Infrastructure.Sharding;
 /// </summary>
 public sealed class ShardingOptions
 {
+    public string? ManagedMySqlConnectionStringTemplate { get; set; }
+
+    public string[] LegacyMySqlShardKeys { get; set; } = [];
     public const string SectionName = "Sharding";
 
     /// <summary>The token replaced by a tenant's <c>ShardKey</c>.</summary>

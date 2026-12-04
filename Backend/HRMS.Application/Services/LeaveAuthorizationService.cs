@@ -20,7 +20,8 @@ public sealed class LeaveAuthorizationService(
         bool includeManager,
         bool includeRoleScope,
         DateOnly effectiveDate,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IQueryable<Guid>? managerCandidateEmployeeIds = null)
     {
         var context = await ResolveContextAsync(cancellationToken);
         if (!context.Succeeded || context.Value is null)
@@ -29,18 +30,44 @@ public sealed class LeaveAuthorizationService(
         if (!await HasPermissionAsync(context.Value.TenantId, context.Value.UserId, permission, effectiveDate, cancellationToken))
             return Result<Expression<Func<Employee, bool>>>.Forbidden("The authenticated account lacks the required Leave permission.");
 
+        var identity = includeManager ? await identityResolver.ResolveCurrentAsync(cancellationToken) : null;
+        if (permission == Permissions.Leave.Approve && includeManager && identity?.Value is null)
+            return Result<Expression<Func<Employee, bool>>>.Success(_ => false);
+
         var employee = Expression.Parameter(typeof(Employee), "employee");
         Expression? body = null;
         if (includeRoleScope)
-            body = ReplaceParameter(await accessScope.BuildRoleScopePredicateAsync(effectiveDate, cancellationToken), employee);
+            body = ReplaceParameter(await BuildRoleScopeAsync(permission, effectiveDate, cancellationToken), employee);
 
-        if (includeManager)
+        if (identity?.Value is { } linked)
         {
-            var identity = await identityResolver.ResolveCurrentAsync(cancellationToken);
-            if (identity.Succeeded && identity.Value is not null)
+            var candidate = Expression.Lambda<Func<Employee, bool>>(
+                BuildCurrentManagerPredicate(employee, linked.EmployeeId, effectiveDate), employee);
+            var candidates = db.Employees.AsNoTracking().Where(candidate);
+            if (managerCandidateEmployeeIds is not null)
+                candidates = candidates.Where(x => managerCandidateEmployeeIds.Contains(x.Id));
+
+            var candidateIds = await candidates.Select(x => x.Id).ToListAsync(cancellationToken);
+            var managedIds = new List<Guid>();
+            foreach (var employeeId in candidateIds)
             {
-                var managerPredicate = BuildCurrentManagerPredicate(employee, identity.Value.EmployeeId, effectiveDate);
-                body = body is null ? managerPredicate : Expression.OrElse(body, managerPredicate);
+                if (await IsCurrentManagerAsync(linked.EmployeeId, employeeId, effectiveDate, cancellationToken))
+                    managedIds.Add(employeeId);
+            }
+
+            if (managedIds.Count > 0)
+            {
+                var ids = managedIds.ToArray();
+                Expression<Func<Employee, bool>> managerPredicate = x => EF.Constant(ids).Contains(x.Id);
+                var managerBody = ReplaceParameter(managerPredicate, employee);
+                body = body is null ? managerBody : Expression.OrElse(body, managerBody);
+            }
+
+            if (permission == Permissions.Leave.Approve)
+            {
+                Expression<Func<Employee, bool>> otherEmployee = x => x.Id != linked.EmployeeId;
+                if (body is not null)
+                    body = Expression.AndAlso(body, ReplaceParameter(otherEmployee, employee));
             }
         }
 
@@ -75,22 +102,35 @@ public sealed class LeaveAuthorizationService(
         if (includeSelf && identity is not null && employeeId == identity.EmployeeId)
             return Result<bool>.Success(true);
 
+        if (permission == Permissions.Leave.Approve && includeManager && (identity is null || identity.EmployeeId == employeeId))
+            return Result<bool>.Success(false);
+
         if (includeRoleScope)
         {
-            var roleScopePredicate = await accessScope.BuildRoleScopePredicateAsync(effectiveDate, cancellationToken);
+            var roleScopePredicate = await BuildRoleScopeAsync(permission, effectiveDate, cancellationToken);
             if (await db.Employees.AsNoTracking().Where(roleScopePredicate).AnyAsync(x => x.Id == employeeId, cancellationToken))
                 return Result<bool>.Success(true);
         }
 
-        if (includeManager)
-        {
-            var manager = await managerResolver.ResolveAsync(employeeId, effectiveDate, cancellationToken);
-            if (manager.Succeeded && manager.Value?.Status == EmployeeManagerResolutionStatus.Resolved &&
-                identity is not null && manager.Value.ManagerId == identity.EmployeeId)
-                return Result<bool>.Success(true);
-        }
+        return Result<bool>.Success(includeManager && identity is not null &&
+            await IsCurrentManagerAsync(identity.EmployeeId, employeeId, effectiveDate, cancellationToken));
+    }
 
-        return Result<bool>.Success(false);
+    private Task<Expression<Func<Employee, bool>>> BuildRoleScopeAsync(
+        string permission, DateOnly effectiveDate, CancellationToken cancellationToken) =>
+        permission == Permissions.Leave.Approve
+            ? accessScope.BuildLeaveApprovalRoleScopePredicateAsync(effectiveDate, cancellationToken)
+            : accessScope.BuildRoleScopePredicateAsync(effectiveDate, cancellationToken);
+
+    private async Task<bool> IsCurrentManagerAsync(
+        Guid managerId, Guid employeeId, DateOnly effectiveDate, CancellationToken cancellationToken)
+    {
+        if (managerId == employeeId)
+            return false;
+
+        var manager = await managerResolver.ResolveAsync(employeeId, effectiveDate, cancellationToken);
+        return manager.Succeeded && manager.Value?.Status == EmployeeManagerResolutionStatus.Resolved &&
+               manager.Value.ManagerId == managerId;
     }
 
     private async Task<Result<AuthorizationContext>> ResolveContextAsync(CancellationToken cancellationToken)

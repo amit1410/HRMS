@@ -5,13 +5,18 @@ using HRMS.Application.DTOs.PlatformTenants;
 using HRMS.Domain.Entities;
 using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence.Catalog;
+using HRMS.Infrastructure.Sharding;
+using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using HRMS.Infrastructure.Persistence.Seed;
 using HRMS.Domain.Authorization;
+using MySql.Data.MySqlClient;
 
 namespace HRMS.Infrastructure.Persistence;
 
@@ -52,9 +57,12 @@ public sealed class PlatformTenantService : IPlatformTenantService
 
     public async Task<Result<IReadOnlyList<PlatformTenantListItemDto>>> ListAsync(CancellationToken cancellationToken = default)
     {
-        var tenants = await _catalog.Tenants.AsNoTracking().OrderBy(x => x.TenantCode).ToListAsync(cancellationToken);
+        var tenants = await _catalog.Tenants.AsNoTracking().OrderBy(x => x.TenantCode)
+            .Select(x => new { x.Id, x.TenantCode, x.TenantName, x.Host, x.DatabaseProvider, x.ShardKey, x.Status })
+            .ToListAsync(cancellationToken);
         return Result<IReadOnlyList<PlatformTenantListItemDto>>.Success(
-            tenants.Select(ToListItem).ToList());
+            tenants.Select(x => new PlatformTenantListItemDto(
+                x.Id, x.TenantCode, x.TenantName, x.Host, x.DatabaseProvider, x.ShardKey, x.Status, WebUrl(x.Host))).ToList());
     }
 
     public async Task<Result<PlatformTenantDetailDto>> GetAsync(Guid id, CancellationToken cancellationToken = default)
@@ -83,10 +91,16 @@ public sealed class PlatformTenantService : IPlatformTenantService
         var shapeError = ValidateNormalizedValues(tenantCode, host, shardKey, _environment.IsDevelopment());
         if (shapeError is not null)
             return Result<PlatformTenantDetailDto>.Invalid(shapeError.Value.Field, shapeError.Value.Message);
+        if (IsReservedPlatformHost(host))
+            return Result<PlatformTenantDetailDto>.Invalid(nameof(request.Host), "The platform host is reserved for platform administration.");
         if (request.DatabaseProvider is not (DatabaseProviderType.SqlServer or DatabaseProviderType.MySql))
             return Result<PlatformTenantDetailDto>.Invalid(nameof(request.DatabaseProvider), "DatabaseProvider is not supported.");
 
-        if (await _catalog.Tenants.AnyAsync(x => x.TenantCode.ToUpper() == tenantCode, cancellationToken))
+        var existingStatus = await _catalog.Tenants.Where(x => x.TenantCode.ToUpper() == tenantCode)
+            .Select(x => (TenantStatus?)x.Status).SingleOrDefaultAsync(cancellationToken);
+        if (existingStatus == TenantStatus.Inactive)
+            return Result<PlatformTenantDetailDto>.Conflict("TenantCode is already in use by an Inactive tenant. Open its details and select Retry Provisioning.");
+        if (existingStatus is not null)
             return Result<PlatformTenantDetailDto>.Conflict("TenantCode is already in use.");
         if (await _catalog.Tenants.AnyAsync(x => x.Host.ToLower() == host, cancellationToken))
             return Result<PlatformTenantDetailDto>.Conflict("Host is already in use.");
@@ -107,51 +121,7 @@ public sealed class PlatformTenantService : IPlatformTenantService
             Status = TenantStatus.Inactive
         };
 
-        _catalog.Tenants.Add(tenant);
-        try
-        {
-            await _catalog.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            return Result<PlatformTenantDetailDto>.Conflict("Tenant identity already exists.");
-        }
-
-        string? temporaryPassword = null;
-        var phase = "CatalogCreated";
-        try
-        {
-            phase = "CatalogBrandingCreated";
-            await EnsureDefaultBrandingAsync(tenant, cancellationToken);
-            var shard = new ShardDescriptor(
-                tenant.Id, tenant.TenantCode, tenant.Host, tenant.ShardKey, tenant.Status, tenant.DatabaseProvider);
-            phase = "DatabaseProvisioning";
-            await _provisioning.ProvisionAsync(shard, cancellationToken);
-            phase = "InitialAdminCreation";
-            temporaryPassword = await CreateInitialAdminAsync(tenant, request, adminEmail, cancellationToken);
-
-            phase = "TenantActivation";
-            await ActivateTenantCopyAsync(tenant, cancellationToken);
-
-            tenant.Status = TenantStatus.Active;
-            await _catalog.SaveChangesAsync(cancellationToken);
-
-            _logger.LogInformation(
-                "Platform tenant onboarding completed by {ActorUserId}: {TenantId} {TenantCode} {Host} {Provider} at {UtcNow}.",
-                _actor.UserId, tenant.Id, tenant.TenantCode, tenant.Host, tenant.DatabaseProvider, DateTime.UtcNow);
-
-            return Result<PlatformTenantDetailDto>.Success(ToDetail(tenant, adminEmail, temporaryPassword), "Tenant created successfully.");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogError(
-                "Platform tenant onboarding failed by {ActorUserId}: {TenantId} {TenantCode} {Host} {Provider}. "
-                + "Tenant remains Inactive for operator retry. ProvisioningPhase={ProvisioningPhase} ErrorCode={ErrorCode}.",
-                _actor.UserId, tenant.Id, tenant.TenantCode, tenant.Host, tenant.DatabaseProvider, phase, SafeErrorCode(ex));
-            return Result<PlatformTenantDetailDto>.Failure(
-                ResultStatus.Conflict,
-                "Tenant provisioning failed. The tenant remains Inactive for operator diagnosis and retry.");
-        }
+        return await OnboardAsync(tenant, request.FirstName, request.LastName, adminEmail, retry: false, cancellationToken);
     }
 
     public async Task<Result<PlatformTenantDetailDto>> UpdateInactiveAsync(
@@ -271,37 +241,101 @@ public sealed class PlatformTenantService : IPlatformTenantService
             || await _catalog.Tenants.AnyAsync(x => x.Id != id && x.ShardKey.ToLower() == tenant.ShardKey, cancellationToken))
             return Result<PlatformTenantDetailDto>.Conflict("Tenant routing identity is no longer unique; operator diagnosis is required.");
 
-        var phase = "CatalogCreated";
+        return await OnboardAsync(tenant, request.FirstName, request.LastName, adminEmail, retry: true, cancellationToken);
+    }
+
+    private async Task<Result<PlatformTenantDetailDto>> OnboardAsync(
+        Tenant tenant, string firstName, string lastName, string adminEmail, bool retry,
+        CancellationToken cancellationToken)
+    {
+        var shard = new ShardDescriptor(
+            tenant.Id, tenant.TenantCode, tenant.Host, tenant.ShardKey, tenant.Status, tenant.DatabaseProvider);
+        var phase = "CatalogRegistration";
+        var registered = retry;
         try
         {
-            phase = "CatalogBrandingCreated";
-            await EnsureDefaultBrandingAsync(tenant, cancellationToken);
-            var shard = new ShardDescriptor(
-                tenant.Id, tenant.TenantCode, tenant.Host, tenant.ShardKey, tenant.Status, tenant.DatabaseProvider);
+            using var scope = tenant.DatabaseProvider == DatabaseProviderType.MySql &&
+                !ConfiguredProvider.IsSqlite(_configuration) ? _scopeFactory?.CreateScope() : null;
+            var managed = scope?.ServiceProvider.GetRequiredService<MySqlTenantOnboarding>();
+            await using var managedCatalog = managed?.OpenCatalog();
+            IHrmsCatalogDbContext catalog = managedCatalog is null ? _catalog : managedCatalog;
+            await using var shardLock = managed is null ? null : await managed.LockShardAsync(shard, cancellationToken);
+
+            if (!retry)
+            {
+                if (managed is not null)
+                    await managed.AssertFreshShardAsync(shardLock!, shard, cancellationToken);
+                catalog.Tenants.Add(tenant);
+                await catalog.SaveChangesAsync(cancellationToken);
+                registered = true;
+            }
+            else if (managed is not null)
+            {
+                tenant = await catalog.Tenants.SingleAsync(row => row.Id == shard.TenantId, cancellationToken);
+                if (tenant.Status != TenantStatus.Inactive)
+                    return Result<PlatformTenantDetailDto>.Conflict("Only an Inactive tenant can be retried.");
+                if (tenant.Host != shard.Host || tenant.ShardKey != shard.ShardKey || tenant.TenantCode != shard.TenantCode)
+                    return Result<PlatformTenantDetailDto>.Conflict("The tenant routing identity changed. Reload it before retrying.");
+            }
+
+            phase = "CatalogBranding";
+            await EnsureDefaultBrandingAsync(catalog, tenant, cancellationToken);
             phase = "DatabaseProvisioning";
-            await _provisioning.ProvisionAsync(shard, cancellationToken);
-            await _provisioning.SynchronizeTenantIdentityAsync(shard, cancellationToken);
+            await using var managedDb = managed?.OpenShard(shard, scope!.ServiceProvider);
+            if (managed is not null)
+            {
+                await managed.PrepareShardAsync(shardLock!, managedDb!, shard, retry, cancellationToken);
+                var detached = await catalog.Tenants.AsNoTracking().SingleAsync(row => row.Id == shard.TenantId, cancellationToken);
+                await scope!.ServiceProvider.GetRequiredService<TenantProvisioningService>()
+                    .PrepareAndSeedAsync(managedDb!, detached, shard, scope.ServiceProvider, cancellationToken);
+            }
+            else
+            {
+                await _provisioning.ProvisionAsync(shard, cancellationToken);
+                if (retry)
+                    await _provisioning.SynchronizeTenantIdentityAsync(shard, cancellationToken);
+            }
+
             phase = "InitialAdminCreation";
-            var temporaryPassword = await CreateInitialAdminAsync(tenant, request, adminEmail, cancellationToken);
+            using var tenantScope = managedDb is null ? _scopeFactory!.CreateScope() : null;
+            if (tenantScope is not null)
+                tenantScope.ServiceProvider.GetRequiredService<IShardContext>().Use(shard);
+            var db = managedDb ?? tenantScope!.ServiceProvider.GetRequiredService<HrmsDbContext>();
+            var temporaryPassword = await CreateInitialAdminAsync(
+                db, tenant, firstName, lastName, adminEmail, cancellationToken);
+
             phase = "TenantActivation";
-            await ActivateTenantCopyAsync(tenant, cancellationToken);
+            await ActivateTenantCopyAsync(db, tenant, synchronizeIdentity: managed is not null && retry, cancellationToken);
             tenant.Status = TenantStatus.Active;
-            await _catalog.SaveChangesAsync(cancellationToken);
+            await catalog.SaveChangesAsync(cancellationToken);
+            if (scope?.ServiceProvider.GetService<IMemoryCache>() is { } cache)
+                TenantShardResolver.Invalidate(cache, tenant.Host);
             _logger.LogInformation(
-                "Platform tenant retry completed by {ActorUserId}: {TenantId} {TenantCode} {Host} {Provider}.",
+                "Platform tenant onboarding completed by {ActorUserId}: {TenantId} {TenantCode} {Host} {Provider}.",
                 _actor.UserId, tenant.Id, tenant.TenantCode, tenant.Host, tenant.DatabaseProvider);
             return Result<PlatformTenantDetailDto>.Success(
-                ToDetail(tenant, adminEmail, temporaryPassword), "Tenant provisioning retry completed successfully.");
+                ToDetail(tenant, adminEmail, temporaryPassword),
+                retry ? "Tenant provisioning retry completed successfully." : "Tenant created successfully.");
+        }
+        catch (DbUpdateException ex) when (!registered && IsTenantIdentityConflict(ex))
+        {
+            return Result<PlatformTenantDetailDto>.Conflict("Tenant identity already exists.");
+        }
+        catch (TenantProvisioningException ex) when (ex.Code is "MySqlShardAlreadyExists" or "MySqlOnboardingInProgress")
+        {
+            return Result<PlatformTenantDetailDto>.Conflict(ex.Message);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(
-                "Platform tenant retry failed by {ActorUserId}: {TenantId} {TenantCode} {Host} {Provider}. "
-                + "Tenant remains Inactive. ProvisioningPhase={ProvisioningPhase} ErrorCode={ErrorCode}.",
-                _actor.UserId, tenant.Id, tenant.TenantCode, tenant.Host, tenant.DatabaseProvider, phase, SafeErrorCode(ex));
-            return Result<PlatformTenantDetailDto>.Failure(
-                ResultStatus.Conflict,
-                "Tenant provisioning retry failed. The tenant remains Inactive for operator diagnosis.");
+                "Platform tenant onboarding failed for {TenantId} {TenantCode} {Provider}. "
+                + "ProvisioningPhase={ProvisioningPhase} ErrorCode={ErrorCode}.",
+                tenant.Id, tenant.TenantCode, tenant.DatabaseProvider, phase, SafeErrorCode(ex));
+            var detail = ex is TenantProvisioningException classified ? classified.Message : $"The {phase} step failed.";
+            var recovery = registered
+                ? "The tenant remains Inactive. Review the failure, then use Retry Provisioning from its details."
+                : "Tenant registration did not complete.";
+            return Result<PlatformTenantDetailDto>.Unavailable($"Tenant provisioning failed. {detail} {recovery}");
         }
     }
 
@@ -380,24 +414,27 @@ public sealed class PlatformTenantService : IPlatformTenantService
                 "Temporary password generated. Copy it now; it will not be shown again."));
     }
 
-    private async Task ActivateTenantCopyAsync(Tenant tenant, CancellationToken cancellationToken)
+    private static async Task ActivateTenantCopyAsync(
+        HrmsDbContext db, Tenant tenant, bool synchronizeIdentity, CancellationToken cancellationToken)
     {
-        using var scope = _scopeFactory.CreateScope();
-        var provider = scope.ServiceProvider;
-        provider.GetRequiredService<IShardContext>().Use(new ShardDescriptor(
-            tenant.Id, tenant.TenantCode, tenant.Host, tenant.ShardKey, TenantStatus.Active, tenant.DatabaseProvider));
-        var db = provider.GetRequiredService<HrmsDbContext>();
         var tenantCopy = await db.Tenants.SingleAsync(x => x.Id == tenant.Id, cancellationToken);
+        if (synchronizeIdentity)
+        {
+            tenantCopy.TenantCode = tenant.TenantCode;
+            tenantCopy.Host = tenant.Host;
+            tenantCopy.ShardKey = tenant.ShardKey;
+        }
         tenantCopy.Status = TenantStatus.Active;
         await db.SaveChangesAsync(cancellationToken);
     }
 
-    private async Task EnsureDefaultBrandingAsync(Tenant tenant, CancellationToken cancellationToken)
+    private static async Task EnsureDefaultBrandingAsync(
+        IHrmsCatalogDbContext catalog, Tenant tenant, CancellationToken cancellationToken)
     {
-        if (await _catalog.TenantBranding.AnyAsync(x => x.TenantId == tenant.Id, cancellationToken))
+        if (await catalog.TenantBranding.AnyAsync(x => x.TenantId == tenant.Id, cancellationToken))
             return;
 
-        _catalog.TenantBranding.Add(new TenantBranding
+        catalog.TenantBranding.Add(new TenantBranding
         {
             TenantId = tenant.Id,
             IsPublic = true,
@@ -408,26 +445,22 @@ public sealed class PlatformTenantService : IPlatformTenantService
             SsoEnabled = false,
             SsoProviderName = null
         });
-        await _catalog.SaveChangesAsync(cancellationToken);
+        await catalog.SaveChangesAsync(cancellationToken);
     }
 
     private async Task<string> CreateInitialAdminAsync(
+        HrmsDbContext db,
         Tenant tenant,
-        CreatePlatformTenantRequest request,
+        string firstName,
+        string lastName,
         string adminEmail,
         CancellationToken cancellationToken)
     {
-        using var scope = _scopeFactory.CreateScope();
-        var provider = scope.ServiceProvider;
-        provider.GetRequiredService<IShardContext>().Use(new ShardDescriptor(
-            tenant.Id, tenant.TenantCode, tenant.Host, tenant.ShardKey, tenant.Status, tenant.DatabaseProvider));
-        var db = provider.GetRequiredService<HrmsDbContext>();
-
         var existing = await db.Users.IgnoreQueryFilters()
             .SingleOrDefaultAsync(x => x.TenantId == tenant.Id && x.Email.ToLower() == adminEmail, cancellationToken);
         if (existing is not null)
         {
-            var hasTenantAdminRole = existing.IsActive && await db.UserRoles.AnyAsync(
+            var hasTenantAdminRole = existing.IsActive && await db.UserRoles.IgnoreQueryFilters().AnyAsync(
                 x => x.UserId == existing.Id && x.TenantId == tenant.Id && x.RoleId == SeedData.RoleId(RoleNames.TenantAdmin),
                 cancellationToken);
             if (!hasTenantAdminRole)
@@ -441,8 +474,8 @@ public sealed class PlatformTenantService : IPlatformTenantService
             Id = Guid.NewGuid(),
             TenantId = tenant.Id,
             Email = adminEmail,
-            FirstName = request.FirstName.Trim(),
-            LastName = request.LastName.Trim(),
+            FirstName = firstName.Trim(),
+            LastName = lastName.Trim(),
             PasswordHash = _passwordHasher.Hash(password),
             IsActive = true
         };
@@ -456,30 +489,6 @@ public sealed class PlatformTenantService : IPlatformTenantService
         await db.SaveChangesAsync(cancellationToken);
         return password;
     }
-
-    private Task<string> CreateInitialAdminAsync(
-        Tenant tenant,
-        RetryPlatformTenantRequest request,
-        string adminEmail,
-        CancellationToken cancellationToken) =>
-        CreateInitialAdminAsync(tenant, new CreatePlatformTenantRequest
-        {
-            TenantName = tenant.TenantName,
-            TenantCode = tenant.TenantCode,
-            Host = tenant.Host,
-            DatabaseProvider = tenant.DatabaseProvider,
-            ShardKey = tenant.ShardKey,
-            Email = tenant.Email,
-            Phone = tenant.Phone,
-            Address = tenant.Address,
-            FirstName = request.FirstName,
-            LastName = request.LastName,
-            InitialAdminEmail = request.InitialAdminEmail
-        }, adminEmail, cancellationToken);
-
-    private PlatformTenantListItemDto ToListItem(Tenant tenant) => new(
-        tenant.Id, tenant.TenantCode, tenant.TenantName, tenant.Host, tenant.DatabaseProvider,
-        tenant.ShardKey, tenant.Status, WebUrl(tenant.Host));
 
     private PlatformTenantDetailDto ToDetail(Tenant tenant, string? adminEmail = null, string? temporaryPassword = null) => new(
         tenant.Id, tenant.TenantCode, tenant.TenantName, tenant.Host, tenant.DatabaseProvider,
@@ -496,9 +505,63 @@ public sealed class PlatformTenantService : IPlatformTenantService
         return configuredHosts.Any(configured => string.Equals(configured, host, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static string SafeErrorCode(Exception exception) => exception is TenantProvisioningException classified
-        ? classified.Code
-        : "TenantProvisioningFailed";
+    private static string SafeErrorCode(Exception exception)
+    {
+        for (Exception? cause = exception; cause is not null; cause = cause.InnerException)
+        {
+            if (cause is TenantProvisioningException classified)
+                return classified.Code;
+            if (cause is MySqlException mysql)
+                return $"MySqlError_{mysql.Number}";
+        }
+        return "TenantProvisioningFailed";
+    }
+
+    private static bool IsTenantIdentityConflict(DbUpdateException exception)
+    {
+        for (var cause = exception.InnerException; cause is not null; cause = cause.InnerException)
+        {
+            switch (cause)
+            {
+                case MySqlException { Number: 1062 } mysql:
+                    // MySQL ends the duplicate-entry diagnostic with the quoted index, after the duplicate value.
+                    var message = mysql.Message.TrimEnd();
+                    var end = message.EndsWith('\'') ? message.Length - 1 : -1;
+                    var start = end > 0 ? message.LastIndexOf('\'', end - 1) : -1;
+                    if (start < 0) return false;
+                    var key = message[(start + 1)..end].Split('.');
+                    return (key.Length == 1 || key[^2].Equals("Tenants", StringComparison.OrdinalIgnoreCase))
+                        && IsTenantIdentityIndex(key[^1]);
+                case SqlException sql:
+                    return sql.Errors.Cast<SqlError>().Any(IsSqlServerTenantIdentityConflict);
+                case SqliteException { SqliteExtendedErrorCode: 2067 } sqlite:
+                    // SQLite reports the indexed column rather than the index name.
+                    return sqlite.Message.EndsWith("UNIQUE constraint failed: Tenants.TenantCode'.", StringComparison.Ordinal)
+                        || sqlite.Message.EndsWith("UNIQUE constraint failed: Tenants.Host'.", StringComparison.Ordinal)
+                        || sqlite.Message.EndsWith("UNIQUE constraint failed: Tenants.ShardKey'.", StringComparison.Ordinal);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSqlServerTenantIdentityConflict(SqlError error)
+    {
+        if (error.Number is not (2601 or 2627)) return false;
+
+        // The two quoted identifiers precede any diagnostic values. 2601 reports table/index;
+        // 2627 reports constraint/table. Do not match an index name in the supplied value.
+        var parts = error.Message.Split('\'', 5);
+        if (parts.Length != 5) return false;
+        var (table, index) = error.Number == 2601 ? (parts[1], parts[3]) : (parts[3], parts[1]);
+        return table.Split('.')[^1].Equals("Tenants", StringComparison.OrdinalIgnoreCase)
+            && IsTenantIdentityIndex(index);
+    }
+
+    private static bool IsTenantIdentityIndex(string name) =>
+        name.Equals("IX_Tenants_TenantCode", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("IX_Tenants_Host", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("IX_Tenants_ShardKey", StringComparison.OrdinalIgnoreCase);
 
     private static (string Field, string Message)? ValidateNormalizedValues(
         string code, string host, string shardKey, bool developmentHostRequired)

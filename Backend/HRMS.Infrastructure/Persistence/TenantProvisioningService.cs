@@ -45,7 +45,13 @@ public sealed class TenantProvisioningService : ITenantProvisioningService
 
         var tenant = await LoadCatalogRowAsync(provider, shard, cancellationToken);
 
-        var db = provider.GetRequiredService<HrmsDbContext>();
+        await PrepareAndSeedAsync(provider.GetRequiredService<HrmsDbContext>(), tenant, shard, provider, cancellationToken);
+    }
+
+    internal async Task PrepareAndSeedAsync(
+        HrmsDbContext db, Tenant tenant, ShardDescriptor shard, IServiceProvider provider,
+        CancellationToken cancellationToken)
+    {
         try
         {
             await SchemaPreparer.PrepareAsync(
@@ -130,7 +136,7 @@ public sealed class TenantProvisioningService : ITenantProvisioningService
                 ex);
         }
 
-        if (string.IsNullOrWhiteSpace(databaseName) || databaseName.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_'))
+        if (!IsSafeMySqlDatabaseName(databaseName))
             throw new TenantProvisioningException(
                 "MySqlDatabaseNameInvalid",
                 "The configured MySQL tenant database name is not a safe identifier.");
@@ -247,6 +253,10 @@ public sealed class TenantProvisioningService : ITenantProvisioningService
 
     internal static string GetMySqlDatabaseName(string connectionString) =>
         new MySqlConnectionStringBuilder(connectionString).Database;
+
+    internal static bool IsSafeMySqlDatabaseName(string databaseName) =>
+        databaseName.Length is > 0 and <= 64 &&
+        databaseName.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
 
     internal static string CreateMySqlServerConnectionString(string tenantConnectionString)
     {

@@ -7,6 +7,7 @@ using HRMS.Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using System.Data;
 using System.Linq.Expressions;
+using System.Security.Cryptography;
 using System.Text;
 using RoleDto = HRMS.Application.Abstractions.RoleSummary;
 
@@ -27,8 +28,49 @@ public sealed class RoleAssignmentService : IRoleAssignmentService
         if (!CanManage()) return Result<IReadOnlyList<RoleDto>>.Forbidden("Role assignment permission is required.");
         var roles = await _db.Roles.AsNoTracking().OrderBy(x => x.Name).ToListAsync(ct);
         var items = roles.Where(x => !assignableOnly || x.Name is not (RoleNames.Employee or RoleNames.Manager))
-            .Select(x => new RoleDto(x.Id, x.Name, x.Description)).ToList();
+            .Select(x => new RoleDto(x.Id, x.Name, x.Description, _db.SupportsTenantRoles ? x.TenantId.HasValue : null)).ToList();
         return Result<IReadOnlyList<RoleDto>>.Success(items);
+    }
+
+    public async Task<Result<RoleDto>> CreateRoleAsync(CreateTenantRole input, CancellationToken ct = default)
+    {
+        if (!_db.SupportsTenantRoles)
+            return Result<RoleDto>.Conflict("This tenant's role catalog needs the tenant-role schema upgrade.");
+        if (_tenant.TenantId is not Guid tenantId || _tenant.UserId is not Guid userId ||
+            !await CanManageCustomRolesAsync(tenantId, userId, ct))
+            return Result<RoleDto>.Forbidden("A tenant-wide administrator is required to create roles.");
+
+        var name = input.Name?.Trim() ?? "";
+        var description = input.Description?.Trim();
+        if (name.Length is < 1 or > 50 || name.Any(char.IsControl))
+            return Result<RoleDto>.Invalid("name", "Enter a role name of at most 50 characters.");
+        if (description?.Length > 250)
+            return Result<RoleDto>.Invalid("description", "Enter a description of at most 250 characters.");
+        if (RoleNames.All.Contains(name, StringComparer.OrdinalIgnoreCase) ||
+            await _db.Roles.AnyAsync(x => x.Name.ToUpper() == name.ToUpperInvariant(), ct))
+            return Result<RoleDto>.Conflict("That role name is already in use.");
+
+        var role = new Role { Id = RandomNumberGenerator.GetInt32(100_000, int.MaxValue), TenantId = tenantId, Name = name, Description = description };
+        if (input.GrantLeaveApproval)
+        {
+            var permissionId = await _db.Permissions.Where(x => x.Name == Permissions.Leave.Approve)
+                .Select(x => (int?)x.Id).SingleOrDefaultAsync(ct);
+            if (permissionId is null)
+                return Result<RoleDto>.Conflict("The leave approval permission is unavailable.");
+            role.RolePermissions.Add(new RolePermission { RoleId = role.Id, PermissionId = permissionId.Value });
+        }
+        _db.Roles.Add(role);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateException) { return Result<RoleDto>.Conflict("The role could not be created. Reload the role list and retry."); }
+        return Result<RoleDto>.Success(new(role.Id, role.Name, role.Description, true));
+    }
+
+    private Task<bool> CanManageCustomRolesAsync(Guid tenantId, Guid userId, CancellationToken ct)
+    {
+        var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);
+        return _db.UserRoles.AnyAsync(x => x.TenantId == tenantId && x.UserId == userId && x.User!.IsActive &&
+            x.Role!.TenantId == null && (x.Role.Name == RoleNames.TenantAdmin || x.Role.Name == RoleNames.SuperAdmin) &&
+            x.EffectiveFrom <= today && (x.EffectiveTo == null || x.EffectiveTo >= today) && !x.Scopes.Any(), ct);
     }
 
     public async Task<Result<PagedResult<RoleAssignmentDto>>> GetAssignmentsAsync(RoleAssignmentQuery query, CancellationToken ct = default)
@@ -172,6 +214,8 @@ public sealed class RoleAssignmentService : IRoleAssignmentService
             return Result<RoleAssignmentDto>.Invalid("effectiveTo", "EffectiveTo cannot be before EffectiveFrom.");
         var role = await _db.Roles.SingleOrDefaultAsync(x => x.Id == request.RoleId, ct);
         if (role is null) return Result<RoleAssignmentDto>.NotFound("Role not found.");
+        if (role.TenantId.HasValue && !await CanManageCustomRolesAsync(tenantId, actorId, ct))
+            return Result<RoleAssignmentDto>.Forbidden("A tenant-wide administrator is required to assign custom roles.");
         if (role.Name is RoleNames.Employee or RoleNames.Manager)
             return Result<RoleAssignmentDto>.Invalid("roleId", "Employee and Manager roles are system-managed.");
         if (role.Name == RoleNames.SuperHR && (actorId == userId || !await HasRoleAsync(actorId, RoleNames.SuperHR, tenantId, ct)))
@@ -179,7 +223,7 @@ public sealed class RoleAssignmentService : IRoleAssignmentService
         if (!await _db.Users.AnyAsync(x => x.Id == userId && x.TenantId == tenantId, ct))
             return Result<RoleAssignmentDto>.NotFound("Account not found.");
         var scopes = request.Scopes ?? [];
-        if (!ScopesAllowed(role.Name, scopes))
+        if (role.TenantId.HasValue ? scopes.Any(x => !Enum.IsDefined(x.ScopeType)) : !ScopesAllowed(role.Name, scopes))
             return Result<RoleAssignmentDto>.Invalid("scopes", "One or more scopes are not allowed for this role.");
         if (scopes.GroupBy(x => (x.ScopeType, x.ScopeEntityId)).Any(x => x.Count() > 1))
             return Result<RoleAssignmentDto>.Invalid("scopes", "Duplicate scopes are not allowed.");

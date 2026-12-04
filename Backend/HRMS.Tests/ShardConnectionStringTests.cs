@@ -165,6 +165,22 @@ public class ShardConnectionStringTests
         Assert.DoesNotContain("legacy-demo01", connection);
     }
 
+    [Theory]
+    [InlineData("VerifyCA")]
+    [InlineData("VerifyFull")]
+    public void Development_preserves_verified_tls_for_catalog_and_shard_connections(string sslMode)
+    {
+        var catalog = $"Server=127.0.0.1;Database=qa_catalog;SslMode={sslMode};SslCa=qa-ca.pem";
+        var shardTemplate = catalog.Replace("qa_catalog", "qa_{shardKey}");
+        var factory = CreateFactory(new Dictionary<string, string?>
+        {
+            ["Sharding:MySqlConnectionStringTemplate"] = shardTemplate
+        });
+
+        Assert.Equal(catalog, MySqlConnectionStringNormalizer.ForRuntime(catalog, isDevelopment: true));
+        Assert.Equal(catalog.Replace("qa_catalog", "qa_demo01"), factory.For(Shard("demo01", DatabaseProviderType.MySql)));
+    }
+
     [Fact]
     public void MySql_fails_closed_when_its_template_is_missing_without_leaking_configuration()
     {

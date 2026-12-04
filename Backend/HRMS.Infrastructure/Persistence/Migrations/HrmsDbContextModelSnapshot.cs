@@ -3525,6 +3525,10 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                     b.Property<Guid?>("DesignationId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("OfficialEmailKey")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
                     b.Property<string>("Email")
                         .IsRequired()
                         .HasMaxLength(256)
@@ -3656,8 +3660,9 @@ namespace HRMS.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("TenantId", "DesignationId");
 
-                    b.HasIndex("TenantId", "Email")
-                        .IsUnique();
+                    b.HasIndex("TenantId", "OfficialEmailKey")
+                        .IsUnique()
+                        .HasFilter("[OfficialEmailKey] IS NOT NULL");
 
                     b.HasIndex("TenantId", "EmployeeCode")
                         .IsUnique()
@@ -7948,6 +7953,9 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                     b.Property<Guid?>("SectionId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<Guid?>("SelectionGroupId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<Guid?>("SubDepartmentId")
                         .HasColumnType("uniqueidentifier");
 
@@ -8641,6 +8649,77 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveRequestApprovalStep", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ActivatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<bool>("AllowRepeatApprover")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid?>("ApproverEmployeeId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ApproverUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("CreatedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("DecidedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid?>("DecidedByUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("DefinitionJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("Issue")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("ModifiedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Position")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("VersionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "VersionId");
+
+                    b.HasIndex("TenantId", "RequestId", "Position")
+                        .IsUnique();
+
+                    b.HasIndex("TenantId", "ApproverUserId", "Status", "RequestId");
+
+                    b.ToTable("LeaveRequestApprovalSteps", (string)null);
+                });
+
             modelBuilder.Entity("HRMS.Domain.Entities.LeaveRequestDay", b =>
                 {
                     b.Property<Guid>("Id")
@@ -8801,6 +8880,143 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                         .IsUnique();
 
                     b.ToTable("LeaveTypes", (string)null);
+                });
+
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveWorkflowAssignment", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("CreatedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ModifiedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Priority")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Slot")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<int>("Target")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("TargetId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("VersionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "VersionId");
+
+                    b.HasIndex("TenantId", "Target", "TargetId", "Slot")
+                        .IsUnique();
+
+                    b.ToTable("LeaveWorkflowAssignments", (string)null);
+                });
+
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveWorkflowAudit", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<Guid>("ActorUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("After")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("Before")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("CreatedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ModifiedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("OccurredAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "RequestId", "OccurredAtUtc");
+
+                    b.ToTable("LeaveWorkflowAudits", (string)null);
+                });
+
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveWorkflowVersion", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ApplicabilityJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<DateTime>("CreatedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ModifiedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<Guid>("PublishedByUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Sequence")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("VersionNumber")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "Code", "VersionNumber")
+                        .IsUnique();
+
+                    b.ToTable("LeaveWorkflowVersions", (string)null);
                 });
 
             modelBuilder.Entity("HRMS.Domain.Entities.LoanHistory", b =>
@@ -13888,10 +14104,14 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
 
+                    b.Property<Guid?>("TenantId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.HasKey("Id");
 
-                    b.HasIndex("Name")
-                        .IsUnique();
+                    b.HasIndex("TenantId", "Name")
+                        .IsUnique()
+                        .HasFilter("[TenantId] IS NOT NULL");
 
                     b.ToTable("Roles", (string)null);
                 });
@@ -22745,6 +22965,55 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                     b.Navigation("Tenant");
                 });
 
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveRequestApprovalStep", b =>
+                {
+                    b.HasOne("HRMS.Domain.Entities.LeaveRequest", "Request")
+                        .WithMany("ApprovalSteps")
+                        .HasForeignKey("TenantId", "RequestId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("HRMS.Domain.Entities.LeaveWorkflowVersion", "Version")
+                        .WithMany()
+                        .HasForeignKey("TenantId", "VersionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.OwnsMany("HRMS.Domain.Entities.LeaveStepApprover", "EligibleApprovers", b1 =>
+                        {
+                            b1.Property<Guid>("TenantId")
+                                .HasColumnType("uniqueidentifier");
+
+                            b1.Property<Guid>("StepId")
+                                .HasColumnType("uniqueidentifier");
+
+                            b1.Property<Guid>("UserId")
+                                .ValueGeneratedOnAdd()
+                                .HasColumnType("uniqueidentifier");
+
+                            b1.Property<Guid?>("EmployeeId")
+                                .HasColumnType("uniqueidentifier");
+
+                            b1.HasKey("TenantId", "StepId", "UserId");
+
+                            b1.HasIndex("TenantId", "UserId", "StepId");
+
+                            b1.ToTable("LeaveStepApprovers", (string)null);
+
+                            b1.WithOwner()
+                                .HasForeignKey("TenantId", "StepId")
+                                .HasPrincipalKey("TenantId", "Id");
+                        });
+
+                    b.Navigation("EligibleApprovers");
+
+                    b.Navigation("Request");
+
+                    b.Navigation("Version");
+                });
+
             modelBuilder.Entity("HRMS.Domain.Entities.LeaveRequestDay", b =>
                 {
                     b.HasOne("HRMS.Domain.Entities.Tenant", "Tenant")
@@ -22810,6 +23079,28 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("Tenant");
+                });
+
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveWorkflowAssignment", b =>
+                {
+                    b.HasOne("HRMS.Domain.Entities.LeaveWorkflowVersion", "Version")
+                        .WithMany()
+                        .HasForeignKey("TenantId", "VersionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Version");
+                });
+
+            modelBuilder.Entity("HRMS.Domain.Entities.LeaveWorkflowAudit", b =>
+                {
+                    b.HasOne("HRMS.Domain.Entities.LeaveRequest", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "RequestId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("HRMS.Domain.Entities.LoanHistory", b =>
@@ -24599,6 +24890,14 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                     b.Navigation("Tenant");
                 });
 
+            modelBuilder.Entity("HRMS.Domain.Entities.Role", b =>
+                {
+                    b.HasOne("HRMS.Domain.Entities.Tenant", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
             modelBuilder.Entity("HRMS.Domain.Entities.RolePermission", b =>
                 {
                     b.HasOne("HRMS.Domain.Entities.Permission", "Permission")
@@ -26239,8 +26538,7 @@ namespace HRMS.Infrastructure.Persistence.Migrations
                 {
                     b.HasOne("HRMS.Domain.Entities.WelcomeInvitationBatch", "Batch")
                         .WithMany("Attempts")
-                        .HasForeignKey("BatchId")
-                        .OnDelete(DeleteBehavior.ClientSetNull);
+                        .HasForeignKey("BatchId");
 
                     b.HasOne("HRMS.Domain.Entities.Employee", "Employee")
                         .WithMany()
@@ -26718,6 +27016,8 @@ namespace HRMS.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("HRMS.Domain.Entities.LeaveRequest", b =>
                 {
+                    b.Navigation("ApprovalSteps");
+
                     b.Navigation("Days");
 
                     b.Navigation("Events");

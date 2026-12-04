@@ -189,6 +189,9 @@ public sealed class LeavePolicyApplicabilitySet : BaseEntity, ITenantEntity
 {
     public Guid TenantId { get; set; }
     public Guid LeavePolicyVersionId { get; set; }
+    // A null key is a legacy single-row group. Rows with the same key in a version
+    // contribute alternatives within each field and retain the existing master foreign keys.
+    public Guid? SelectionGroupId { get; set; }
     public HRMS.Domain.Enums.Gender? Gender { get; set; }
     public Guid? HoldingCompanyId { get; set; }
     public Guid? LobId { get; set; }

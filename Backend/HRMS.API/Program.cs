@@ -16,6 +16,8 @@ using Microsoft.OpenApi;
 using Serilog;
 using System.Text.Json.Serialization;
 
+var runLocalQaPreflight = args is ["--local-qa-connection-preflight", ..];
+
 // Bootstrap logger: captures failures that occur before the host (and full Serilog config) is built.
 Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
@@ -23,7 +25,7 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
-    var builder = WebApplication.CreateBuilder(args);
+    var builder = WebApplication.CreateBuilder(runLocalQaPreflight ? args[1..] : args);
 
     var employeeBulkUploadOptions = builder.Configuration.GetSection(EmployeeBulkUploadOptions.SectionName).Get<EmployeeBulkUploadOptions>() ?? new EmployeeBulkUploadOptions();
     if (employeeBulkUploadOptions.Validate() is { } employeeBulkUploadOptionsProblem)
@@ -45,16 +47,34 @@ try
         throw new InvalidOperationException("EmployeeImportStorage:Provider must be explicitly configured outside Development.");
 
     // Structured logging via Serilog, configured from appsettings ("Serilog" section).
-    builder.Host.UseSerilog((context, services, configuration) => configuration
-        .ReadFrom.Configuration(context.Configuration)
-        .ReadFrom.Services(services)
-        .Enrich.FromLogContext());
+    builder.Host.UseSerilog((context, services, configuration) =>
+    {
+        if (!runLocalQaPreflight)
+        {
+            configuration.ReadFrom.Configuration(context.Configuration)
+                .ReadFrom.Services(services)
+                .Enrich.FromLogContext();
+        }
+    });
 
     // Application + Infrastructure services (DbContext with configurable provider, password hasher,
     // token service, auth service, validators).
 builder.Services.AddApplication();
+builder.Services.Configure<HRMS.Application.Services.LeaveWorkflowOptions>(
+    builder.Configuration.GetSection("LeaveApprovalWorkflow"));
+builder.Services.AddScoped<HRMS.API.Controllers.LeaveWorkflowTenantFilter>();
 builder.Services.AddScoped<EmployeeScopeAuthorizationFilter>();
     builder.Services.AddInfrastructure(builder.Configuration, builder.Environment);
+    if (builder.Environment.IsDevelopment() && builder.Configuration.GetValue<bool>("LocalQa:RestrictPasswordRecovery"))
+    {
+        var recoveryProvider = PasswordRecoveryProviderOptions.Load(builder.Configuration, isDevelopment: true);
+        builder.Services.AddSingleton(new PasswordRecoveryQaScope(
+            builder.Configuration.GetValue<Guid?>("LocalQa:PasswordRecoveryQaUserId"),
+            builder.Configuration["LocalQa:PasswordRecoveryQaRegisteredEmail"],
+            string.Equals(recoveryProvider.EffectiveTenantEmailProvider, "Smtp", StringComparison.OrdinalIgnoreCase)
+                ? builder.Configuration["LocalQa:RealEmailRecoveryTenantCode"]
+                : null));
+    }
     builder.Services.AddSingleton<IPlatformTokenService, PlatformJwtTokenService>();
     builder.Services.AddScoped<IPlatformAuthService, PlatformAuthService>();
 
@@ -143,6 +163,14 @@ builder.Services.AddScoped<EmployeeScopeAuthorizationFilter>();
 
     var app = builder.Build();
 
+    if (runLocalQaPreflight)
+    {
+        await using (app)
+        {
+            return await LocalQaConnectionPreflight.RunAsync(app);
+        }
+    }
+
     // Log effective runtime configuration and the resolved DI implementation. This is startup-only and
     // intentionally excludes all SMTP settings and credentials.
     StartupEmailDiagnostics.LogEmailConfiguration(
@@ -181,6 +209,28 @@ builder.Services.AddScoped<EmployeeScopeAuthorizationFilter>();
 
     // Centralized exception handling must sit at the top of the pipeline.
     app.UseMiddleware<ExceptionHandlingMiddleware>();
+
+    if (app.Environment.IsDevelopment() && app.Configuration.GetValue<bool>("LocalQa:ReadOnly"))
+    {
+        var healthChecksOnly = app.Configuration.GetValue<bool>("LocalQa:HealthChecksOnly");
+        app.Use(async (context, next) =>
+        {
+            var method = context.Request.Method;
+            if (!HttpMethods.IsGet(method) && !HttpMethods.IsHead(method) && !HttpMethods.IsOptions(method))
+            {
+                await FailureResponse.WriteAsync(context, StatusCodes.Status405MethodNotAllowed, "Local QA permits read-only requests.");
+                return;
+            }
+
+            if (healthChecksOnly && context.Request.Path != "/health" && context.Request.Path != "/ready")
+            {
+                await FailureResponse.WriteAsync(context, StatusCodes.Status404NotFound, "Local QA exposes only health checks.");
+                return;
+            }
+
+            await next();
+        });
+    }
 
     // The temporary catalog diagnostic is never cacheable, including authorization failures.
     app.Use(async (context, next) =>
@@ -302,6 +352,12 @@ builder.Services.AddScoped<EmployeeScopeAuthorizationFilter>();
 // or swallowed — rethrowing lets the caller capture the host it asked for.
 catch (Exception ex) when (ex is not HostAbortedException)
 {
+    if (runLocalQaPreflight)
+    {
+        Console.Error.WriteLine("LOCAL_QA_PREFLIGHT_FAILED STARTUP");
+        return 1;
+    }
+
     Log.Fatal(ex, "HRMS API terminated unexpectedly during startup.");
     return 1; // non-zero so supervisors/CI see the failed start rather than a clean exit
 }

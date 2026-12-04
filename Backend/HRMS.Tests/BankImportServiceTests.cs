@@ -1,4 +1,7 @@
 using System.Text;
+using ClosedXML.Excel;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Spreadsheet;
 using HRMS.Application.DTOs.Banks;
 using HRMS.Infrastructure.Persistence.Seed;
 using HRMS.Tests.TestSupport;
@@ -116,6 +119,63 @@ public class BankImportServiceTests
         var preview = result.Value!;
         Assert.Equal(1, preview.TotalRows);
         Assert.Equal("HDFC", preview.InputRows[0].BankCode);
+    }
+
+    [Fact]
+    public async Task Xlsx_with_an_overlapping_filter_previews_without_writes_and_import_preserves_existing_banks()
+    {
+        using var harness = await OrganizationTestHarness.CreateAsync();
+        var banks = harness.Banks();
+        var existing = Assert.Single((await banks.GetAsync(new BankQuery { Search = "SBI" })).Value!.Items);
+        using var upload = new MemoryStream();
+        using (var workbook = new XLWorkbook())
+        {
+            var sheet = workbook.AddWorksheet("Banks");
+            sheet.Cell("A1").InsertData(new[]
+            {
+                new[] { "BankCode", "BankName", "Active" },
+                new[] { "NEWQA", "New QA Bank", "true" }
+            });
+            sheet.Range("A1:C2").CreateTable("TestBanks");
+            workbook.SaveAs(upload);
+        }
+
+        upload.Position = 0;
+        using (var document = SpreadsheetDocument.Open(upload, isEditable: true))
+        {
+            var sheet = document.WorkbookPart!.WorksheetParts.Single().Worksheet;
+            sheet.InsertBefore(new AutoFilter { Reference = "A1:C2" }, sheet.GetFirstChild<TableParts>());
+            sheet.Save();
+        }
+        upload.Position = 0;
+
+        var result = await harness.BankImports().ValidateAsync(BankImportMode.CreateOnly, upload, "banks.xlsx");
+
+        Assert.True(result.Succeeded);
+        var preview = result.Value!;
+        Assert.Equal(1, preview.NewRows);
+        Assert.Equal(0, preview.ErrorRows);
+        Assert.Empty((await banks.GetAsync(new BankQuery { Search = "NEWQA" })).Value!.Items);
+        Assert.Empty((await harness.BankImports().GetHistoryAsync()).Value!);
+
+        var imported = await harness.BankImports().ConfirmAsync(
+            new BankImportConfirmRequest(BankImportMode.CreateOnly, "banks.xlsx", preview.InputRows), "test@example.invalid");
+        Assert.True(imported.Succeeded);
+        Assert.Equal(1, imported.Value!.CreatedRows);
+        Assert.Equal(0, imported.Value.UpdatedRows);
+        Assert.Equal(existing, Assert.Single((await banks.GetAsync(new BankQuery { Search = "SBI" })).Value!.Items));
+    }
+
+    [Fact]
+    public async Task Malformed_xlsx_returns_an_actionable_error()
+    {
+        using var harness = await OrganizationTestHarness.CreateAsync();
+        using var upload = Csv("not an Excel package");
+
+        var result = await harness.BankImports().ValidateAsync(BankImportMode.CreateOnly, upload, "banks.xlsx");
+
+        Assert.False(result.Succeeded);
+        Assert.StartsWith("Could not read the XLSX workbook.", result.Message);
     }
 
     [Fact]

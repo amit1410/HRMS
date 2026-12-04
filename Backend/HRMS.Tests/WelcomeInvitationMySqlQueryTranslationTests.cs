@@ -1,8 +1,12 @@
+using System.Data;
+using System.Data.Common;
+using HRMS.Application.DTOs.Communication;
 using HRMS.Infrastructure.Persistence;
 using HRMS.Tests.TestSupport;
 using HRMS.Application.Services;
 using HRMS.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using MySql.EntityFrameworkCore.Extensions;
 using System.Reflection;
 
@@ -12,6 +16,30 @@ public sealed class WelcomeInvitationMySqlQueryTranslationTests
 {
     private static readonly MethodInfo GuidLiteralGenerator = typeof(WelcomeInvitationService)
         .GetMethod("BuildMySqlGuidLiteralList", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    [Fact]
+    public async Task Mysql_send_binds_the_employee_selection_without_unmapped_guid_parameters()
+    {
+        var tenantId = Guid.NewGuid();
+        var employeeIds = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        var tenant = new TestTenantContext(tenantId, Guid.NewGuid());
+        var options = new DbContextOptionsBuilder<HrmsDbContext>()
+            .UseMySQL("Server=127.0.0.1;Port=1;Database=translation_only;User=test;Password=test")
+            .AddInterceptors(new NoNetworkConnection(), new CaptureEmployeeSelection(tenantId, employeeIds))
+            .Options;
+        await using var db = new HrmsDbContext(options, tenant);
+        var service = new WelcomeInvitationService(db, tenant, null!, TimeProvider.System);
+        var request = new WelcomeInvitationSelectionRequest
+        {
+            EmployeeIds = [.. employeeIds, employeeIds[0]],
+            IdempotencyKey = "mysql-send-test",
+        };
+
+        // ReaderExecuting runs after all parameters are bound. The original Contains query throws
+        // before reaching this point. Stop here so the test exercises binding without connecting.
+        await Assert.ThrowsAsync<EmployeeSelectionBound>(() => service.SendAsync(request, TestContext.Current.CancellationToken));
+        Assert.Equal(ConnectionState.Closed, db.Database.GetDbConnection().State);
+    }
 
     [Fact]
     public void Mysql_guid_literal_generation_handles_empty_single_multiple_and_duplicate_values()
@@ -112,4 +140,33 @@ public sealed class WelcomeInvitationMySqlQueryTranslationTests
 
     private static string BuildGuidLiterals(IEnumerable<Guid> ids)
         => (string)GuidLiteralGenerator.Invoke(null, [ids])!;
+
+    private sealed class NoNetworkConnection : DbConnectionInterceptor
+    {
+        public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
+            DbConnection connection, ConnectionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(InterceptionResult.Suppress());
+    }
+
+    private sealed class CaptureEmployeeSelection(Guid tenantId, Guid[] employeeIds) : DbCommandInterceptor
+    {
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("`WelcomeInvitationBatches`", StringComparison.Ordinal))
+                return ValueTask.FromResult(InterceptionResult<DbDataReader>.SuppressWithResult(new DataTable().CreateDataReader()));
+
+            Assert.Contains("FROM `Employees`", command.CommandText);
+            Assert.Contains("IN (", command.CommandText);
+            Assert.Contains("`TenantId`", command.CommandText);
+            foreach (var employeeId in employeeIds)
+                Assert.Contains($"'{employeeId:D}'", command.CommandText);
+            Assert.NotEmpty(command.Parameters);
+            Assert.All(command.Parameters.Cast<DbParameter>(), parameter =>
+                Assert.Equal(tenantId, Guid.Parse(parameter.Value!.ToString()!)));
+            throw new EmployeeSelectionBound();
+        }
+    }
+
+    private sealed class EmployeeSelectionBound : Exception;
 }

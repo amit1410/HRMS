@@ -5,8 +5,10 @@ using HRMS.Domain.Entities.Separation;
 using HRMS.Domain.Enums;
 using HRMS.Infrastructure.Persistence.Conversions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Configuration;
 using MySql.EntityFrameworkCore.Extensions;
 using RoleEntity = HRMS.Domain.Entities.Role;
 using System.Data;
@@ -34,11 +36,20 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
 
     private readonly ITenantContext _tenantContext;
 
-    public HrmsDbContext(DbContextOptions<HrmsDbContext> options, ITenantContext tenantContext)
+    private readonly IHrmsCatalogDbContext? _catalog;
+
+    public HrmsDbContext(DbContextOptions<HrmsDbContext> options, ITenantContext tenantContext,
+        IShardContext? routing = null, IConfiguration? configuration = null, IHrmsCatalogDbContext? catalog = null)
         : base(options)
     {
         _tenantContext = tenantContext;
+        _catalog = catalog;
+        SupportsTenantRoles = routing?.Current is not { } shard ||
+            configuration?.GetSection("Database:LegacyRoleSchemaShardKeys").Get<string[]>()
+                ?.Contains(shard.ShardKey, StringComparer.OrdinalIgnoreCase) != true;
     }
+
+    public bool SupportsTenantRoles { get; }
 
     public DbSet<Tenant> Tenants => Set<Tenant>();
     public DbSet<User> Users => Set<User>();
@@ -173,6 +184,10 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
     public DbSet<LeaveAccrualOccurrence> LeaveAccrualOccurrences => Set<LeaveAccrualOccurrence>();
     public DbSet<LeavePeriodCloseOccurrence> LeavePeriodCloseOccurrences => Set<LeavePeriodCloseOccurrence>();
     public DbSet<LeaveRequest> LeaveRequests => Set<LeaveRequest>();
+    public DbSet<LeaveWorkflowVersion> LeaveWorkflowVersions => Set<LeaveWorkflowVersion>();
+    public DbSet<LeaveWorkflowAssignment> LeaveWorkflowAssignments => Set<LeaveWorkflowAssignment>();
+    public DbSet<LeaveRequestApprovalStep> LeaveRequestApprovalSteps => Set<LeaveRequestApprovalStep>();
+    public DbSet<LeaveWorkflowAudit> LeaveWorkflowAudits => Set<LeaveWorkflowAudit>();
     public DbSet<LeaveRequestDay> LeaveRequestDays => Set<LeaveRequestDay>();
     public DbSet<LeaveRequestEvent> LeaveRequestEvents => Set<LeaveRequestEvent>();
     public DbSet<LeaveReminderDelivery> LeaveReminderDeliveries => Set<LeaveReminderDelivery>();
@@ -358,6 +373,7 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
         base.OnConfiguring(optionsBuilder);
+        optionsBuilder.ReplaceService<IModelCacheKeyFactory, HrmsModelCacheKeyFactory>();
         if (optionsBuilder.Options.Extensions.Any(extension => extension.Info.IsDatabaseProvider &&
             extension.GetType().Assembly == typeof(SqlServerMigrationsSqlGenerator).Assembly))
             optionsBuilder.ReplaceService<IMigrationsSqlGenerator, SqlServerTenantMigrationsSqlGenerator>();
@@ -400,6 +416,19 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
         modelBuilder.ApplyConfigurationsFromAssembly(
             typeof(HrmsDbContext).Assembly,
             type => type.Namespace?.StartsWith(CatalogConfigurationsNamespace, StringComparison.Ordinal) != true);
+
+        var roles = modelBuilder.Entity<RoleEntity>();
+        if (SupportsTenantRoles)
+        {
+            roles.HasIndex(r => new { r.TenantId, r.Name }).IsUnique();
+            roles.HasOne<Tenant>().WithMany().HasForeignKey(r => r.TenantId).OnDelete(DeleteBehavior.Restrict);
+            roles.HasQueryFilter(r => r.TenantId == null || r.TenantId == _tenantContext.TenantId);
+        }
+        else
+        {
+            roles.Ignore(r => r.TenantId);
+            roles.HasIndex(r => r.Name).IsUnique();
+        }
 
         if (Database.IsSqlServer())
         {
@@ -802,6 +831,10 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
         modelBuilder.Entity<WorkLocation>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
         modelBuilder.Entity<CostCenter>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
         modelBuilder.Entity<PositionChangeReason>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
+        modelBuilder.Entity<LeaveWorkflowVersion>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
+        modelBuilder.Entity<LeaveWorkflowAssignment>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
+        modelBuilder.Entity<LeaveRequestApprovalStep>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
+        modelBuilder.Entity<LeaveWorkflowAudit>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
         modelBuilder.Entity<EmployeeCodeConfig>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
         modelBuilder.Entity<EmployeeCodeConfigVersion>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
         modelBuilder.Entity<EmployeeCodeConfigurationAuditEvent>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
@@ -811,16 +844,34 @@ public class HrmsDbContext : DbContext, IHrmsDbContext
         modelBuilder.Entity<EmployeeCodeSequence>().HasQueryFilter(e => e.TenantId == _tenantContext.TenantId);
     }
 
-    public override int SaveChanges()
-    {
-        ApplyAuditAndTenantStamps();
-        return base.SaveChanges();
-    }
+    public override int SaveChanges() => SaveChangesAsync().GetAwaiter().GetResult();
 
-    public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+    public async Task<bool> RequiresUniqueOfficialEmailAsync(Guid tenantId, CancellationToken ct) =>
+        _catalog is null || !await _catalog.TenantBranding.AsNoTracking().AnyAsync(
+            b => b.TenantId == tenantId && b.LoginIdentifierMode == TenantLoginIdentifierMode.EmployeeCodeOnly, ct);
+
+    public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
         ApplyAuditAndTenantStamps();
-        return base.SaveChangesAsync(cancellationToken);
+        var changes = ChangeTracker.Entries<Employee>()
+            .Where(e => e.State == EntityState.Added || e.Property(x => x.Email).IsModified)
+            .Select(e => e.Entity).GroupBy(e => e.TenantId).OrderBy(g => g.Key).ToList();
+        if (changes.Count == 0) return await base.SaveChangesAsync(cancellationToken);
+
+        await using var transaction = Database.CurrentTransaction is null
+            ? await Database.BeginTransactionAsync(cancellationToken) : null;
+        foreach (var group in changes)
+        {
+            // Use the same tenant row lock as the login-mode preflight.
+            await Tenants.Where(t => t.Id == group.Key).ExecuteUpdateAsync(
+                s => s.SetProperty(t => t.Status, t => t.Status), cancellationToken);
+            var unique = await RequiresUniqueOfficialEmailAsync(group.Key, cancellationToken);
+            foreach (var employee in group)
+                employee.OfficialEmailKey = unique ? employee.Email.Trim().ToLowerInvariant() : null;
+        }
+        var saved = await base.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        return saved;
     }
 
     public Task<Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default)

@@ -2,6 +2,7 @@ import { api, request } from './client.ts'
 import type { LeaveType } from './leaveConfiguration.ts'
 import type { ApiResponse } from './types.ts'
 import type { PagedResult } from './types.ts'
+import type { ApprovalStep } from './leaveWorkflows.ts'
 
 export function listLeaveTypesForRequest(signal?: AbortSignal): Promise<PagedResult<LeaveType>> {
   return request(() => api.get<ApiResponse<PagedResult<LeaveType>>>('/api/leave-types/available', { signal }))
@@ -138,6 +139,7 @@ export interface LeaveRequestDetail {
   leavePolicyVersionId: string
   requestDays: LeaveRequestDetailDay[]
   events: LeaveRequestEvent[]
+  approvalSteps?: ApprovalStep[]
 }
 
 export function listMyLeaveRequests(page = 1, pageSize = 25): Promise<LeaveRequestPage> {
@@ -184,12 +186,13 @@ export interface LeaveApprovalDetail {
   leavePolicyVersionId: string
   requestDays: LeaveRequestDetailDay[]
   events: LeaveRequestEvent[]
+  approvalSteps?: ApprovalStep[]
 }
 
 export interface LeaveApprovalResult {
   requestId: string
   status: LeaveRequestStatus
-  eventType: 'Approved' | 'Rejected'
+  eventType: 'Approved' | 'Rejected' | 'ApprovalStepActivated'
   occurredAtUtc: string
 }
 

@@ -121,6 +121,8 @@ public static class DependencyInjection
         services.AddHostedService<AttendanceDevicePullWorker>();
 
         var welcomeOptions = configuration.GetSection(WelcomeInvitationOptions.SectionName).Get<WelcomeInvitationOptions>() ?? new WelcomeInvitationOptions();
+        if (welcomeOptions.Validate() is { } welcomeProblem)
+            throw new InvalidOperationException(welcomeProblem);
         services.AddSingleton(welcomeOptions);
         services.AddHostedService<WelcomeInvitationWorker>();
         services.AddScoped<IWelcomeInvitationProcessor, WelcomeInvitationProcessor>();
@@ -179,6 +181,7 @@ public static class DependencyInjection
 
         // Application services depend on the abstractions; each resolves to the same scoped instance as its
         // context, so a request's changes are tracked and saved together.
+        services.AddScoped<Func<IHrmsDbContext>>(sp => () => sp.GetRequiredService<IHrmsDbContext>());
         services.AddScoped<IHrmsDbContext>(sp => sp.GetRequiredService<HrmsDbContext>());
         services.AddScoped<IEmployeeImportPreflightReadStore, EmployeeImportPreflightReadStore>();
         services.AddScoped<IPermissionCatalogProvisioner, PermissionCatalogProvisioner>();
@@ -257,14 +260,33 @@ public static class DependencyInjection
         services.TryAddScoped<IPlatformContext, NullPlatformContext>();
         if (includeDeliveryInfrastructure)
         {
-            services.AddSingleton<IEmailSender>(serviceProvider =>
-                string.Equals(providerOptions!.EmailProvider, "Fake", StringComparison.OrdinalIgnoreCase)
+            IEmailSender CreateEmailSender(IServiceProvider serviceProvider, string provider, string emailSection = "Email") =>
+                string.Equals(provider, "Fake", StringComparison.OrdinalIgnoreCase)
                     ? new DevelopmentEmailSender(
                         serviceProvider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<DevelopmentEmailSender>>(),
                         hostEnvironment?.IsDevelopment() ?? true)
                     : new SmtpEmailSender(
                         configuration,
-                        serviceProvider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<SmtpEmailSender>>()));
+                        serviceProvider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<SmtpEmailSender>>(),
+                        emailSection);
+            services.AddSingleton<IEmailSender>(serviceProvider => CreateEmailSender(serviceProvider, providerOptions!.EmailProvider));
+            const string welcomeEmailSection = WelcomeInvitationOptions.SectionName + ":Email";
+            if (configuration[$"{welcomeEmailSection}:Provider"] is { Length: > 0 } welcomeProvider)
+            {
+                if (!string.Equals(welcomeProvider, "Smtp", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(welcomeProvider, "Fake", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Welcome invitation email provider must be Smtp or Fake.");
+                services.AddScoped<IWelcomeInvitationEmailSender>(serviceProvider =>
+                    string.IsNullOrWhiteSpace(welcomeOptions.TargetTenantCode) || string.Equals(
+                        serviceProvider.GetRequiredService<IShardContext>().Current?.TenantCode,
+                        welcomeOptions.TargetTenantCode, StringComparison.OrdinalIgnoreCase)
+                        ? CreateEmailSender(serviceProvider, welcomeProvider, welcomeEmailSection)
+                        : serviceProvider.GetRequiredService<IEmailSender>());
+            }
+            services.AddSingleton<ITenantPasswordRecoveryEmailSender>(serviceProvider =>
+                string.Equals(providerOptions!.EffectiveTenantEmailProvider, providerOptions.EmailProvider, StringComparison.OrdinalIgnoreCase)
+                    ? serviceProvider.GetRequiredService<IEmailSender>()
+                    : CreateEmailSender(serviceProvider, providerOptions.EffectiveTenantEmailProvider));
             services.AddHttpClient<Msg91SmsOtpSender>(client =>
             {
                 client.BaseAddress = new Uri(configuration["Msg91:BaseUrl"] ?? "https://control.msg91.com/api/v5/");
@@ -277,7 +299,9 @@ public static class DependencyInjection
         }
 
         // Singleton: it creates the scope each organization is provisioned in rather than living in one.
-        services.AddSingleton<ITenantProvisioningService, TenantProvisioningService>();
+        services.AddSingleton<TenantProvisioningService>();
+        services.AddSingleton<ITenantProvisioningService>(sp => sp.GetRequiredService<TenantProvisioningService>());
+        services.AddScoped<MySqlTenantOnboarding>();
         services.AddScoped<IPlatformTenantService, PlatformTenantService>();
         services.AddScoped<IPlatformPasswordRecoveryService, PlatformPasswordRecoveryService>();
 

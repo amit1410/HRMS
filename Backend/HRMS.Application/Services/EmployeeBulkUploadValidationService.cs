@@ -605,12 +605,11 @@ public sealed class EmployeeBulkUploadValidationService(
                 Add(issues, r, "ManagerId", "Manager Employee Code", c["Manager Employee Code"], "manager.inactive_employment", "Manager is not actively employed on the joining date.", "Choose an employee with one active employment record for this date.");
         }
         var existing = await db.Employees.IgnoreQueryFilters().AsNoTracking().Where(x => x.TenantId == tenantId).Select(x => new { x.AadhaarNumber, x.PanNumber, x.Email }).ToListAsync(ct);
-        var existingContacts = await db.EmployeeContacts.IgnoreQueryFilters().AsNoTracking().Where(x => x.TenantId == tenantId)
-            .Select(x => new { x.OfficialEmail, x.PersonalEmail, x.AlternateEmail }).ToListAsync(ct);
+        var uniqueEmail = await db.RequiresUniqueOfficialEmailAsync(tenantId, ct);
         var existingAadhaar = existing.Where(x => !string.IsNullOrEmpty(x.AadhaarNumber)).Select(x => x.AadhaarNumber!).ToHashSet(StringComparer.Ordinal);
         var existingPan = existing.Where(x => !string.IsNullOrEmpty(x.PanNumber)).Select(x => x.PanNumber!).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var existingEmails = existing.Select(x => x.Email)
-            .Concat(existingContacts.SelectMany(x => new[] { x.OfficialEmail, x.PersonalEmail, x.AlternateEmail }))
+            .Select(x => x.Trim())
             .Where(x => !string.IsNullOrEmpty(x)).Select(x => x!)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var seenAadhaar = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var seenPan = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var seenEmail = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -619,8 +618,9 @@ public sealed class EmployeeBulkUploadValidationService(
             var aadhaar = sheet.Cell(r, c["Aadhaar Number *"]).GetString().Trim(); var pan = sheet.Cell(r, c["PAN *"]).GetString().Trim();
             if (aadhaar.Length > 0 && (existingAadhaar.Contains(aadhaar) || !seenAadhaar.Add(aadhaar))) Add(issues, r, "AadhaarNumber", "Aadhaar Number *", c["Aadhaar Number *"], "employee.duplicate", "This identifier is already used by an existing employee or another file row.", "Verify the employee record; the identifier is not shown in preview.");
             if (pan.Length > 0 && (existingPan.Contains(pan) || !seenPan.Add(pan))) Add(issues, r, "PanNumber", "PAN *", c["PAN *"], "employee.duplicate", "This identifier is already used by an existing employee or another file row.", "Verify the employee record; the identifier is not shown in preview.");
-            foreach (var header in new[] { "Official Email", "Personal Email", "Alternate Email" })
+            if (uniqueEmail)
             {
+                const string header = "Official Email";
                 var email = sheet.Cell(r, c[header]).GetString().Trim();
                 if (email.Length == 0) continue;
                 if (existingEmails.Contains(email) || !seenEmail.Add(email))

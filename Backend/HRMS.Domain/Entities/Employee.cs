@@ -31,6 +31,7 @@ public class Employee : BaseEntity, ITenantEntity
 
     /// <summary>Work email address. Unique per tenant, and unrelated to any <see cref="User"/> login.</summary>
     public string Email { get; set; } = string.Empty;
+    public string? OfficialEmailKey { get; set; }
 
     public string? Phone { get; set; }
 

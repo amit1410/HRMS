@@ -520,6 +520,8 @@ public static class SeedData
             , DomainPermissions.Confirmation.PolicyView, DomainPermissions.Confirmation.PolicyManage, DomainPermissions.Confirmation.PolicyPublish, DomainPermissions.Confirmation.SchedulerView, DomainPermissions.Confirmation.SchedulerManage, DomainPermissions.Confirmation.ReviewSubmit, DomainPermissions.Confirmation.Decide, DomainPermissions.Confirmation.DashboardView
             , DomainPermissions.Confirmation.ReviewQuestionView, DomainPermissions.Confirmation.ReviewQuestionManage, DomainPermissions.Confirmation.RatingScaleView, DomainPermissions.Confirmation.RatingScaleManage
             , DomainPermissions.Confirmation.ReviewCaseView, DomainPermissions.Confirmation.ReviewCaseManage, DomainPermissions.Confirmation.ReviewHrbpSubmit
+            , DomainPermissions.WelcomeInvitation.View, DomainPermissions.WelcomeInvitation.Send, DomainPermissions.WelcomeInvitation.Resend,
+            DomainPermissions.WelcomeInvitation.Retry, DomainPermissions.WelcomeInvitation.ViewHistory
         },
         [RoleNames.HRManager] = new[]
         {

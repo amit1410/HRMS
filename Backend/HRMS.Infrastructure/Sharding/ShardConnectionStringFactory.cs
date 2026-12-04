@@ -11,6 +11,7 @@ namespace HRMS.Infrastructure.Sharding;
 internal interface IShardConnectionStringFactory
 {
     string For(ShardDescriptor? shard);
+    bool UsesManagedMySql(string shardKey);
 }
 
 internal sealed class ShardConnectionStringFactory : IShardConnectionStringFactory
@@ -19,6 +20,8 @@ internal sealed class ShardConnectionStringFactory : IShardConnectionStringFacto
     private readonly string? _legacySqlServerTemplate;
     private readonly string? _sqlServerTemplate;
     private readonly string? _mySqlTemplate;
+    private readonly string? _managedMySqlTemplate;
+    private readonly HashSet<string> _legacyMySqlShardKeys;
     private readonly string? _sqliteTemplate;
     private readonly bool _sqlite;
     private readonly bool _development;
@@ -36,6 +39,8 @@ internal sealed class ShardConnectionStringFactory : IShardConnectionStringFacto
         _legacySqlServerTemplate = NullIfWhiteSpace(sharding.ConnectionStringTemplate);
         _sqlServerTemplate = NullIfWhiteSpace(sharding.SqlServerConnectionStringTemplate);
         _mySqlTemplate = NullIfWhiteSpace(sharding.MySqlConnectionStringTemplate);
+        _managedMySqlTemplate = NullIfWhiteSpace(sharding.ManagedMySqlConnectionStringTemplate);
+        _legacyMySqlShardKeys = sharding.LegacyMySqlShardKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         _sqliteTemplate = NullIfWhiteSpace(sharding.SqliteConnectionStringTemplate);
         _development = development;
 
@@ -75,7 +80,8 @@ internal sealed class ShardConnectionStringFactory : IShardConnectionStringFacto
             : shard.DatabaseProvider switch
             {
                 DatabaseProviderType.SqlServer => _sqlServerTemplate ?? _legacySqlServerTemplate,
-                DatabaseProviderType.MySql => _mySqlTemplate ?? throw MissingTemplate(DatabaseProviderType.MySql),
+                DatabaseProviderType.MySql => UsesManagedMySql(shard.ShardKey)
+                    ? _managedMySqlTemplate : _mySqlTemplate ?? throw MissingTemplate(DatabaseProviderType.MySql),
                 _ => throw new InvalidOperationException(
                     $"DatabaseProviderNotSupported: tenant provider '{shard.DatabaseProvider}' is not supported.")
             };
@@ -91,11 +97,28 @@ internal sealed class ShardConnectionStringFactory : IShardConnectionStringFacto
                 + "'_', and start with a letter or digit.");
         }
 
+        if (shard.DatabaseProvider == DatabaseProviderType.MySql && UsesManagedMySql(shard.ShardKey))
+        {
+            var builder = new MySql.Data.MySqlClient.MySqlConnectionStringBuilder(template);
+            var separator = builder.Database.IndexOf(ShardingOptions.ShardKeyPlaceholder, StringComparison.Ordinal);
+            if (separator < 1 || !builder.Database.EndsWith(ShardingOptions.ShardKeyPlaceholder, StringComparison.Ordinal))
+                throw new InvalidOperationException("The managed MySQL template must append the shard key to a dedicated database prefix.");
+
+            builder.Database = builder.Database[..separator] + shard.ShardKey;
+            if (!TenantProvisioningService.IsSafeMySqlDatabaseName(builder.Database))
+                throw new InvalidOperationException("The managed MySQL shard database name is invalid.");
+
+            return MySqlConnectionStringNormalizer.ForRuntime(builder.ConnectionString, _development);
+        }
+
         var connectionString = template.Replace(ShardingOptions.ShardKeyPlaceholder, shard.ShardKey, StringComparison.Ordinal);
         return shard.DatabaseProvider == DatabaseProviderType.MySql
             ? MySqlConnectionStringNormalizer.ForRuntime(connectionString, _development)
             : connectionString;
     }
+
+    public bool UsesManagedMySql(string shardKey) =>
+        !_sqlite && _managedMySqlTemplate is not null && !_legacyMySqlShardKeys.Contains(shardKey);
 
     private string SharedConnectionString(DatabaseProviderType provider)
     {

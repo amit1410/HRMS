@@ -10,7 +10,6 @@ namespace HRMS.Application.Services;
 
 public sealed class LeaveBalanceImportService : ILeaveBalanceImportService
 {
-    private static readonly string[] RequiredHeaders = ["EmployeeCode", "LeaveTypeCode", "LeavePeriod", "OpeningBalance", "EffectiveDate"];
     private readonly IHrmsDbContext _db;
     private readonly ITenantContext _tenant;
     private readonly ILeaveBalanceTransactionPoster _poster;
@@ -19,15 +18,29 @@ public sealed class LeaveBalanceImportService : ILeaveBalanceImportService
     public LeaveBalanceImportService(IHrmsDbContext db, ITenantContext tenant, ILeaveBalanceTransactionPoster poster, TimeProvider clock)
     { _db = db; _tenant = tenant; _poster = poster; _clock = clock; }
 
+    public async Task<Result<byte[]>> CreateTemplateAsync(CancellationToken ct = default)
+    {
+        if (_tenant.TenantId is not Guid tenantId) return Result<byte[]>.Unauthorized("An authenticated tenant is required.");
+
+        var types = await ActiveLeaveTypes(tenantId).OrderBy(type => type.Code).ToListAsync(ct);
+        var activePeriods = ActiveLeavePeriods(tenantId);
+        var uniqueCodes = activePeriods.GroupBy(period => period.Code).Where(group => group.Count() == 1).Select(group => group.Key);
+        var periods = await activePeriods.Where(period => uniqueCodes.Contains(period.Code))
+            .OrderBy(period => period.StartDate).ThenBy(period => period.Code).ToListAsync(ct);
+        return Result<byte[]>.Success(LeaveBalanceImportFile.CreateTemplate(types, periods));
+    }
+
     public async Task<Result<LeaveBalanceImportBatchDto>> ValidateAsync(string fileName, Stream content, CancellationToken ct = default)
     {
         if (_tenant.TenantId is not Guid tenantId || _tenant.UserId is not Guid userId)
             return Result<LeaveBalanceImportBatchDto>.Unauthorized("An authenticated tenant and uploader are required.");
-        if (!string.Equals(Path.GetExtension(fileName), ".csv", StringComparison.OrdinalIgnoreCase))
-            return Result<LeaveBalanceImportBatchDto>.Invalid("file", "Only CSV balance-import files are supported.");
-
-        var parsed = await ParseAsync(content, ct);
-        if (!parsed.Success) return Result<LeaveBalanceImportBatchDto>.Invalid("file", parsed.Error!);
+        var parsed = Path.GetExtension(fileName).ToLowerInvariant() switch
+        {
+            ".csv" => await LeaveBalanceImportFile.ReadCsvAsync(content, ct),
+            ".xlsx" => await LeaveBalanceImportFile.ReadWorkbookAsync(content, ct),
+            _ => new LeaveBalanceImportFile.ParsedFile([], "Upload a CSV or XLSX balance-import file.")
+        };
+        if (parsed.Error is { } parseError) return Result<LeaveBalanceImportBatchDto>.Invalid("file", parseError);
         if (parsed.Rows.Count == 0) return Result<LeaveBalanceImportBatchDto>.Invalid("file", "The import file contains no data rows.");
 
         var batch = new LeaveBalanceImportBatch
@@ -39,44 +52,56 @@ public sealed class LeaveBalanceImportService : ILeaveBalanceImportService
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in parsed.Rows)
         {
+            var errors = item.Formulas.Select(column => $"{column} must contain a value without a formula.").ToList();
             var row = new LeaveBalanceImportRow
             {
                 Id = Guid.NewGuid(), TenantId = tenantId, BatchId = batch.Id, RowNumber = item.RowNumber,
-                EmployeeCode = item.EmployeeCode, LeaveTypeCode = item.LeaveTypeCode, LeavePeriod = item.LeavePeriod,
-                OpeningBalanceText = item.OpeningBalance, EffectiveDateText = item.EffectiveDate, Remarks = item.Remarks,
+                EmployeeCode = Limit(item.EmployeeCode, 100, "EmployeeCode", errors),
+                LeaveTypeCode = Limit(item.LeaveTypeCode, 100, "LeaveTypeCode", errors),
+                LeavePeriod = Limit(item.LeavePeriod, 100, "LeavePeriod", errors),
+                OpeningBalanceText = Limit(item.OpeningBalance, 100, "OpeningBalance", errors),
+                EffectiveDateText = Limit(item.EffectiveDate, 50, "EffectiveDate", errors),
+                Remarks = item.Remarks is { } remarks ? Limit(remarks, 1000, "Remarks", errors) : null,
                 Status = LeaveBalanceImportRowStatus.Valid
             };
-            var errors = new List<string>();
             if (string.IsNullOrWhiteSpace(row.EmployeeCode)) errors.Add("EmployeeCode is required.");
             if (string.IsNullOrWhiteSpace(row.LeaveTypeCode)) errors.Add("LeaveTypeCode is required.");
             if (string.IsNullOrWhiteSpace(row.LeavePeriod)) errors.Add("LeavePeriod is required.");
-            if (!decimal.TryParse(row.OpeningBalanceText, NumberStyles.Number, CultureInfo.InvariantCulture, out var quantity) || quantity <= 0 || decimal.Round(quantity, 3) != quantity)
-                errors.Add("OpeningBalance must be a positive number with at most three decimal places.");
+            if (!decimal.TryParse(item.OpeningBalance, NumberStyles.Number, CultureInfo.InvariantCulture, out var quantity) || quantity <= 0 || quantity > 999999.999m || decimal.Round(quantity, 3) != quantity)
+                errors.Add("OpeningBalance must be between 0.001 and 999999.999 with at most three decimal places.");
             else row.OpeningBalance = quantity;
-            if (!DateOnly.TryParseExact(row.EffectiveDateText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var effectiveDate))
+            if (!DateOnly.TryParseExact(item.EffectiveDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var effectiveDate))
                 errors.Add("EffectiveDate must use yyyy-MM-dd format.");
             else row.EffectiveDate = effectiveDate;
 
-            var key = $"{row.EmployeeCode.Trim()}|{row.LeaveTypeCode.Trim()}|{row.LeavePeriod.Trim()}";
+            var key = $"{item.EmployeeCode}|{item.LeaveTypeCode}|{item.LeavePeriod}";
             if (!seen.Add(key)) errors.Add("The EmployeeCode, LeaveTypeCode, and LeavePeriod combination is duplicated in this file.");
-            if (errors.Count == 0)
+            if (CanResolve("EmployeeCode", item.EmployeeCode))
             {
-                var employee = await _db.Employees.AsNoTracking().SingleOrDefaultAsync(x => x.EmployeeCode == row.EmployeeCode.Trim(), ct);
-                var type = await _db.LeaveTypes.AsNoTracking().SingleOrDefaultAsync(x => x.Code == row.LeaveTypeCode.Trim() && x.IsActive, ct);
-                var periods = await _db.LeavePeriods.AsNoTracking().Where(x => x.Code == row.LeavePeriod.Trim() && x.IsActive).ToListAsync(ct);
+                var employee = await _db.Employees.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == tenantId && x.EmployeeCode == item.EmployeeCode, ct);
                 if (employee is null || employee.Status != EmployeeStatus.Active) errors.Add("EmployeeCode was not found or is inactive in this tenant."); else row.EmployeeId = employee.Id;
+            }
+            if (CanResolve("LeaveTypeCode", item.LeaveTypeCode))
+            {
+                var type = await ActiveLeaveTypes(tenantId).SingleOrDefaultAsync(x => x.Code == item.LeaveTypeCode, ct);
                 if (type is null) errors.Add("LeaveTypeCode was not found or is inactive in this tenant."); else row.LeaveTypeId = type.Id;
-                if (periods.Count != 1) errors.Add(periods.Count == 0 ? "LeavePeriod was not found in this tenant." : "LeavePeriod is ambiguous in this tenant."); else row.LeavePeriodId = periods[0].Id;
+            }
+            if (CanResolve("LeavePeriod", item.LeavePeriod))
+            {
+                var periods = await ActiveLeavePeriods(tenantId).Where(x => x.Code == item.LeavePeriod).Take(2).ToListAsync(ct);
+                if (periods.Count != 1) errors.Add(periods.Count == 0 ? "LeavePeriod was not found or is inactive in this tenant." : "LeavePeriod is ambiguous in this tenant."); else row.LeavePeriodId = periods[0].Id;
                 if (row.EffectiveDate is DateOnly date && periods.Count == 1 && (date < periods[0].StartDate || date > periods[0].EndDate)) errors.Add("EffectiveDate must belong to LeavePeriod.");
-                if (row.EmployeeId is Guid employeeId && row.LeaveTypeId is Guid typeId && row.LeavePeriodId is Guid periodId)
-                {
-                    row.IdempotencyKey = Key(tenantId, employeeId, typeId, periodId);
-                    if (await _db.LeaveBalanceTransactions.AnyAsync(x => x.IdempotencyKey == row.IdempotencyKey, ct)) errors.Add("An opening balance has already been imported for this employee, LeaveType, and LeavePeriod.");
-                }
+            }
+            if (errors.Count == 0 && row.EmployeeId is Guid employeeId && row.LeaveTypeId is Guid typeId && row.LeavePeriodId is Guid periodId)
+            {
+                row.IdempotencyKey = Key(tenantId, employeeId, typeId, periodId);
+                if (await _db.LeaveBalanceTransactions.AnyAsync(x => x.IdempotencyKey == row.IdempotencyKey, ct)) errors.Add("An opening balance has already been imported for this employee, LeaveType, and LeavePeriod.");
             }
             if (errors.Count > 0) { row.Status = LeaveBalanceImportRowStatus.Invalid; row.ErrorCode = "ValidationFailed"; row.ErrorMessage = string.Join(" ", errors); batch.InvalidRows++; }
             else { batch.ValidRows++; }
             batch.Rows.Add(row);
+
+            bool CanResolve(string column, string value) => value.Length is > 0 and <= 100 && !item.Formulas.Contains(column);
         }
         batch.Status = batch.InvalidRows == 0 ? LeaveBalanceImportBatchStatus.Validated : LeaveBalanceImportBatchStatus.Invalid;
         _db.LeaveBalanceImportBatches.Add(batch);
@@ -121,14 +146,16 @@ public sealed class LeaveBalanceImportService : ILeaveBalanceImportService
 
     private static string Key(Guid tenant, Guid employee, Guid type, Guid period) => $"balance-import:{tenant:D}:{employee:D}:{type:D}:{period:D}";
     private static LeaveBalanceImportBatchDto ToDto(LeaveBalanceImportBatch x) => new(x.Id, x.FileName, x.Status, x.TotalRows, x.ValidRows, x.InvalidRows, x.ImportedRows, x.UploadedByUserId, x.UploadedAtUtc, x.CompletedAtUtc, x.FailureReason);
-    private static async Task<(bool Success, string? Error, List<RawRow> Rows)> ParseAsync(Stream content, CancellationToken ct)
+    private IQueryable<LeaveType> ActiveLeaveTypes(Guid tenantId) =>
+        _db.LeaveTypes.AsNoTracking().Where(type => type.TenantId == tenantId && type.IsActive);
+
+    private IQueryable<LeavePeriod> ActiveLeavePeriods(Guid tenantId) =>
+        _db.LeavePeriods.AsNoTracking().Where(period => period.TenantId == tenantId && period.IsActive);
+
+    private static string Limit(string value, int maximumLength, string column, List<string> errors)
     {
-        using var reader = new StreamReader(content, leaveOpen: true); var headerLine = await reader.ReadLineAsync(ct); if (headerLine is null) return (false, "The CSV header is missing.", []);
-        var headers = Csv(headerLine).Select(x => x.Trim()).ToArray(); if (!RequiredHeaders.All(x => headers.Contains(x, StringComparer.OrdinalIgnoreCase))) return (false, "CSV must contain EmployeeCode, LeaveTypeCode, LeavePeriod, OpeningBalance, and EffectiveDate columns.", []);
-        var index = headers.Select((x, i) => (x, i)).ToDictionary(x => x.x, x => x.i, StringComparer.OrdinalIgnoreCase); var rows = new List<RawRow>(); var line = 1;
-        while (await reader.ReadLineAsync(ct) is { } text) { line++; var values = Csv(text); string V(string name) => index.TryGetValue(name, out var i) && i < values.Count ? values[i].Trim() : string.Empty; rows.Add(new(line, V("EmployeeCode"), V("LeaveTypeCode"), V("LeavePeriod"), V("OpeningBalance"), V("EffectiveDate"), index.ContainsKey("Remarks") ? V("Remarks") : null)); }
-        return (true, null, rows);
+        if (value.Length <= maximumLength) return value;
+        errors.Add($"{column} must be at most {maximumLength} characters.");
+        return value[..maximumLength];
     }
-    private static List<string> Csv(string line) { var result = new List<string>(); var value = new System.Text.StringBuilder(); var quoted = false; for (var i = 0; i < line.Length; i++) { var c = line[i]; if (c == '"' && (i + 1 >= line.Length || line[i + 1] != '"')) quoted = !quoted; else if (c == '"' && i + 1 < line.Length && line[i + 1] == '"') { value.Append('"'); i++; } else if (c == ',' && !quoted) { result.Add(value.ToString()); value.Clear(); } else value.Append(c); } result.Add(value.ToString()); return result; }
-    private sealed record RawRow(int RowNumber, string EmployeeCode, string LeaveTypeCode, string LeavePeriod, string OpeningBalance, string EffectiveDate, string? Remarks);
 }

@@ -949,6 +949,26 @@ a:hover {
   color: var(--color-text);
 }
 
+.master-dropdown-with-button .input {
+  padding-right: 2.25rem;
+}
+
+.master-dropdown-toggle {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 2rem;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.master-dropdown-toggle:disabled {
+  color: var(--color-text-subtle);
+  cursor: default;
+}
+
 @media (max-width: 560px) {
   .supervisor-form-section { padding: var(--space-4); }
   .supervisor-form-section .form-grid { grid-template-columns: 1fr; }
@@ -967,6 +987,37 @@ a:hover {
   border-radius: var(--radius-sm);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
   margin-top: var(--space-1);
+}
+
+.master-dropdown-list {
+  margin-top: 0;
+}
+
+.master-dropdown-status {
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-subtle);
+  font-size: var(--text-sm);
+}
+
+.master-multi-select-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.master-multi-select-option:hover, .master-multi-select-option:focus-within {
+  background: var(--color-primary-soft);
+}
+
+.master-multi-select-all {
+  position: sticky;
+  top: 0;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+  font-weight: 600;
 }
 
 .supervisor-field-option {
@@ -3820,3 +3871,33 @@ a:hover {
   .bank-drawer-header, .bank-drawer-body { padding-inline: 1rem; }
   .bank-drawer-footer { margin-inline: -1rem; padding-inline: 1rem; }
 }
+.platform-initial-admin-modal .modal-body dl {
+  display: grid;
+  gap: .45rem;
+  margin: 1rem 0 0;
+}
+
+.platform-initial-admin-modal .modal-body dt {
+  font-weight: 700;
+}
+
+.platform-initial-admin-modal .modal-body dd {
+  margin: 0 0 .45rem;
+  overflow-wrap: anywhere;
+}
+
+.platform-initial-admin-modal .modal-body code {
+  display: block;
+  padding: .65rem .75rem;
+  border: 1px solid #dce7fb;
+  border-radius: 8px;
+  background: #f4f7ff;
+  color: #18304d;
+  font-family: var(--font-mono);
+  user-select: all;
+}
+
+.workflow-step { min-width: 0; margin-block: 0.5rem; padding: 0.5rem 0.75rem; border: 1px solid var(--color-border); }
+.workflow-step-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 0.75rem; }
+.workflow-step-fields > .field { flex: 1 1 9rem; margin: 0; }
+.workflow-step-actions { display: flex; flex-wrap: wrap; gap: 0.25rem; }

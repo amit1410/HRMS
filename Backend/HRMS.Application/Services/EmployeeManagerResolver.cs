@@ -51,30 +51,32 @@ public sealed class EmployeeManagerResolver : IEmployeeManagerResolver
                 EmployeeManagerResolutionStatus.NoApplicableEmployment, employeeId, null, null, null,
                 $"No employment record applies on {asOfDate:yyyy-MM-dd}."));
 
-        var businessDate = DateOnly.FromDateTime(_timeProvider.GetUtcNow().DateTime);
-        var legacySupervisor = await _db.EmployeeSupervisors.AsNoTracking()
-            .Where(s => s.TenantId == tenantId && s.EmployeeId == employeeId)
-            .FirstOrDefaultAsync(cancellationToken);
-        var supervisorManagerId = legacySupervisor?.L1ManagerId;
-        if (record.ManagerId is not Guid managerId)
+        if (asOfDate == DateOnly.FromDateTime(_timeProvider.GetUtcNow().UtcDateTime))
         {
-            if (asOfDate == businessDate &&
-                (employee.ReportingManagerId is not null || supervisorManagerId is not null))
-                return Result<EmployeeManagerResolution>.Success(new(
-                    EmployeeManagerResolutionStatus.LegacyConflict, employeeId, null, null, null,
-                    "The effective employment is explicitly unassigned but a legacy manager assignment remains; reconciliation is required."));
+            var supervisorManagerId = await _db.EmployeeSupervisors.AsNoTracking()
+                .Where(s => s.TenantId == tenantId && s.EmployeeId == employeeId)
+                .Select(s => s.L1ManagerId).FirstOrDefaultAsync(cancellationToken);
+            var mismatches = new[] { employee.ReportingManagerId, supervisorManagerId }
+                .OfType<Guid>().Where(id => id != record.ManagerId).Distinct().ToArray();
+            if (mismatches.Length > 0)
+            {
+                // A scheduled change leaves the current summaries untouched. Once it takes
+                // effect, a summary that matches closed, authoritative history is a stale cache.
+                var formerManagerIds = await _db.EmployeeEmploymentHistory.AsNoTracking()
+                    .Where(h => h.TenantId == tenantId && h.EmployeeId == employeeId && !h.IsSuperseded &&
+                                h.EffectiveTo < record.EffectiveFrom && h.ManagerId.HasValue && mismatches.Contains(h.ManagerId.Value))
+                    .Select(h => h.ManagerId!.Value).Distinct().ToListAsync(cancellationToken);
+                if (formerManagerIds.Count != mismatches.Length)
+                    return Result<EmployeeManagerResolution>.Success(new(
+                        EmployeeManagerResolutionStatus.LegacyConflict, employeeId, record.ManagerId, null, null,
+                        "The effective employment manager differs from a legacy manager assignment; reconciliation is required."));
+            }
+        }
 
+        if (record.ManagerId is not Guid managerId)
             return Result<EmployeeManagerResolution>.Success(new(
                 EmployeeManagerResolutionStatus.NoAssignedManager, employeeId, null, null, null,
                 "The effective employment record has no assigned direct manager."));
-        }
-
-        if (asOfDate == businessDate &&
-            (employee.ReportingManagerId is Guid legacyEmployeeManagerId && legacyEmployeeManagerId != record.ManagerId ||
-             supervisorManagerId is Guid legacySupervisorManagerId && legacySupervisorManagerId != record.ManagerId))
-            return Result<EmployeeManagerResolution>.Success(new(
-                EmployeeManagerResolutionStatus.LegacyConflict, employeeId, record.ManagerId, null, null,
-                "The effective employment manager differs from a legacy manager assignment; reconciliation is required."));
 
         if (managerId == employeeId || !await _db.Employees.AsNoTracking().AnyAsync(
                 e => e.Id == managerId && e.TenantId == tenantId, cancellationToken))

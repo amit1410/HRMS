@@ -30,6 +30,40 @@ public sealed class WelcomeInvitationProcessorTests
         Assert.Equal(1, email.Calls);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Scoped_worker_sends_only_the_target_attempt_or_requests_after_activation(bool singleAttempt)
+    {
+        using var store = new SqliteInMemoryDatabase();
+        var tenant = Guid.NewGuid();
+        var batch = Guid.NewGuid();
+        var target = Guid.NewGuid();
+        var sibling = Guid.NewGuid();
+        var newAttempt = Guid.NewGuid();
+        await SeedAsync(store, tenant, Guid.NewGuid(), target, WelcomeInvitationStatus.Queued, batchId: batch);
+        await SeedAsync(store, tenant, Guid.NewGuid(), sibling, WelcomeInvitationStatus.Queued, batchId: batch);
+        await SeedAsync(store, tenant, Guid.NewGuid(), newAttempt, WelcomeInvitationStatus.Queued, batchId: Guid.NewGuid());
+        await using var db = store.CreateContext(new TestTenantContext(tenant));
+        var activation = new DateTimeOffset(2026, 10, 13, 9, 0, 0, TimeSpan.Zero);
+        await db.WelcomeInvitationAttempts.Where(x => x.Id == newAttempt)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.RequestedAtUtc, activation.UtcDateTime));
+        var email = new RecordingAccountService();
+        var options = new WelcomeInvitationOptions
+        {
+            TargetTenantCode = "WEB4",
+            TargetAttemptId = singleAttempt ? target : null,
+            RequestedFromUtc = singleAttempt ? null : activation
+        };
+
+        await Processor(db, email, new FixedClock(activation.AddHours(1)), options, tenant).ProcessAsync();
+
+        var sent = await db.WelcomeInvitationAttempts.SingleAsync(x => x.DeliveryStatus == WelcomeInvitationStatus.Sent);
+        Assert.Equal(singleAttempt ? target : newAttempt, sent.Id);
+        Assert.Equal(1, email.Calls);
+        Assert.Equal(2, await db.WelcomeInvitationAttempts.CountAsync(x => x.DeliveryStatus == WelcomeInvitationStatus.Queued && x.RetryCount == 0));
+    }
+
     [Fact]
     public async Task Processing_claims_queued_attempt_and_records_success_without_plaintext_token()
     {

@@ -99,18 +99,16 @@ public sealed class WelcomeInvitationService : IWelcomeInvitationService
         if (existing is not null) return Result<WelcomeInvitationSendResult>.Success(new(existing.Id, existing.TotalRequested, existing.TotalAccepted, existing.TotalRejected, []), "The request was already accepted.");
         var now = _clock.GetUtcNow().UtcDateTime;
         var batch = new WelcomeInvitationBatch { Id = Guid.NewGuid(), TenantId = _tenant.TenantId.Value, RequestedByUserId = _tenant.UserId.Value, RequestedAtUtc = now, TotalRequested = ids.Length, Status = WelcomeInvitationBatchStatus.Queued, CorrelationId = Guid.NewGuid().ToString("N"), IdempotencyKey = request.IdempotencyKey.Trim() };
-        var employees = await _db.Employees.AsNoTracking().Where(x => x.TenantId == _tenant.TenantId && ids.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
-        var rows = await BuildRowsForIdsAsync(ids, ct);
-        var rowById = rows.ToDictionary(x => x.EmployeeId);
+        var rowById = (await BuildRowsForIdsAsync(ids, ct)).ToDictionary(x => x.EmployeeId);
         var messages = new List<string>();
         var accepted = 0;
         foreach (var employeeId in ids)
         {
-            if (!employees.TryGetValue(employeeId, out var employee)) { messages.Add($"{employeeId}: employee not found in this tenant."); continue; }
-            if (string.IsNullOrWhiteSpace(employee.Email)) { messages.Add($"{employee.EmployeeCode}: work email is required."); continue; }
-            if (!rowById.TryGetValue(employeeId, out var row) || (!request.Resend && !row.CanSend) || (request.Resend && !(row.CanResend || row.CanRetry)))
-            { messages.Add($"{employee.EmployeeCode}: employee is not eligible for this invitation operation."); continue; }
-            _db.WelcomeInvitationAttempts.Add(new WelcomeInvitationAttempt { Id = Guid.NewGuid(), TenantId = _tenant.TenantId.Value, EmployeeId = employeeId, BatchId = batch.Id, RequestedByUserId = _tenant.UserId.Value, RequestedAtUtc = now, RecipientEmailSnapshot = employee.Email, AttemptType = request.Resend ? WelcomeInvitationAttemptType.Resend : WelcomeInvitationAttemptType.Initial, DeliveryStatus = WelcomeInvitationStatus.Queued, CorrelationId = batch.CorrelationId, IdempotencyKey = $"{request.IdempotencyKey.Trim()}:{employeeId:N}", NextAttemptAtUtc = now });
+            if (!rowById.TryGetValue(employeeId, out var row)) { messages.Add($"{employeeId}: employee not found in this tenant."); continue; }
+            if (string.IsNullOrWhiteSpace(row.WorkEmail)) { messages.Add($"{row.EmployeeCode}: work email is required."); continue; }
+            if ((!request.Resend && !row.CanSend) || (request.Resend && !(row.CanResend || row.CanRetry)))
+            { messages.Add($"{row.EmployeeCode}: employee is not eligible for this invitation operation."); continue; }
+            _db.WelcomeInvitationAttempts.Add(new WelcomeInvitationAttempt { Id = Guid.NewGuid(), TenantId = _tenant.TenantId.Value, EmployeeId = employeeId, BatchId = batch.Id, RequestedByUserId = _tenant.UserId.Value, RequestedAtUtc = now, RecipientEmailSnapshot = row.WorkEmail, AttemptType = request.Resend ? WelcomeInvitationAttemptType.Resend : WelcomeInvitationAttemptType.Initial, DeliveryStatus = WelcomeInvitationStatus.Queued, CorrelationId = batch.CorrelationId, IdempotencyKey = $"{request.IdempotencyKey.Trim()}:{employeeId:N}", NextAttemptAtUtc = now });
             accepted++;
         }
         batch.TotalAccepted = accepted; batch.TotalRejected = ids.Length - accepted;

@@ -87,38 +87,50 @@ public sealed class WelcomeInvitationProcessor(
         return (local.Length == 1 ? "*" : local[..1] + new string('*', Math.Min(6, local.Length - 1))) + email[at..];
     }
 
+    private IQueryable<HRMS.Domain.Entities.WelcomeInvitationAttempt> ClaimableAttempts(Guid tenantId, DateTime now) =>
+        db.WelcomeInvitationAttempts.Where(x => x.TenantId == tenantId
+            && (x.DeliveryStatus == WelcomeInvitationStatus.Queued || x.DeliveryStatus == WelcomeInvitationStatus.Failed || x.DeliveryStatus == WelcomeInvitationStatus.Processing)
+            && (x.NextAttemptAtUtc == null || x.NextAttemptAtUtc <= now)
+            && (x.LeaseExpiresAtUtc == null || x.LeaseExpiresAtUtc <= now)
+            && x.RetryCount < x.MaxAttempts);
+
+    private IQueryable<HRMS.Domain.Entities.WelcomeInvitationAttempt> BackgroundAttempts(Guid tenantId, DateTime now)
+    {
+        var attempts = ClaimableAttempts(tenantId, now);
+        if (options.TargetAttemptId is Guid targetAttemptId)
+            return attempts.Where(x => x.Id == targetAttemptId);
+        if (options.RequestedFromUtc is DateTimeOffset requestedFrom)
+        {
+            var cutoff = requestedFrom.UtcDateTime;
+            return attempts.Where(x => x.RequestedAtUtc >= cutoff);
+        }
+        return attempts;
+    }
+
     public async Task ProcessAsync(CancellationToken ct = default)
     {
-        var now = clock.GetUtcNow().UtcDateTime;
-        var candidates = await db.WelcomeInvitationAttempts
-            .Where(x => (x.DeliveryStatus == WelcomeInvitationStatus.Queued || x.DeliveryStatus == WelcomeInvitationStatus.Failed || x.DeliveryStatus == WelcomeInvitationStatus.Processing)
-                && (x.NextAttemptAtUtc == null || x.NextAttemptAtUtc <= now)
-                && (x.LeaseExpiresAtUtc == null || x.LeaseExpiresAtUtc <= now)
-                && x.RetryCount < x.MaxAttempts)
+        var tenantId = tenantContext?.TenantId ?? Guid.Empty;
+        var candidates = await BackgroundAttempts(tenantId, clock.GetUtcNow().UtcDateTime)
             .OrderBy(x => x.RequestedAtUtc).ThenBy(x => x.Id)
             .Take(Math.Clamp(options.BatchSize, 1, 500))
             .Select(x => new { x.Id, x.BatchId }).ToListAsync(ct);
 
-        var tenantId = tenantContext?.TenantId ?? Guid.Empty;
         logger.LogInformation("Welcome invitation eligible attempts selected. TenantId={TenantId} EligibleAttemptCount={EligibleAttemptCount}.", tenantId, candidates.Count);
         if (candidates.Count == 0)
             logger.LogInformation("Welcome invitation processing skipped because no attempts are eligible. TenantId={TenantId}.", tenantId);
         foreach (var candidate in candidates)
-            await ProcessAttemptScopedAsync(candidate.Id, tenantId, candidate.BatchId, ct);
+            await ProcessAttemptScopedAsync(candidate.Id, tenantId, candidate.BatchId, ct, restrictToWorkerScope: true);
     }
 
     public async Task ProcessAttemptAsync(Guid id, CancellationToken ct = default)
         => await ProcessAttemptScopedAsync(id, tenantContext?.TenantId ?? Guid.Empty, null, ct);
 
-    private async Task ProcessAttemptScopedAsync(Guid id, Guid tenantId, Guid? batchId, CancellationToken ct)
+    private async Task ProcessAttemptScopedAsync(Guid id, Guid tenantId, Guid? batchId, CancellationToken ct, bool restrictToWorkerScope = false)
     {
             var now = clock.GetUtcNow().UtcDateTime;
             var lease = Guid.NewGuid().ToString("N");
-            var claimed = await db.WelcomeInvitationAttempts.Where(x => x.Id == id && x.TenantId == tenantId
-                    && (batchId == null || x.BatchId == batchId)
-                    && (x.DeliveryStatus == WelcomeInvitationStatus.Queued || x.DeliveryStatus == WelcomeInvitationStatus.Failed || x.DeliveryStatus == WelcomeInvitationStatus.Processing)
-                    && (x.LeaseExpiresAtUtc == null || x.LeaseExpiresAtUtc <= now)
-                    && x.RetryCount < x.MaxAttempts)
+        var attempts = restrictToWorkerScope ? BackgroundAttempts(tenantId, now) : ClaimableAttempts(tenantId, now);
+        var claimed = await attempts.Where(x => x.Id == id && (batchId == null || x.BatchId == batchId))
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(x => x.DeliveryStatus, WelcomeInvitationStatus.Processing)
                     .SetProperty(x => x.LeaseId, lease)

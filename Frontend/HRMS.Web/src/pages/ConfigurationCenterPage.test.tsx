@@ -66,6 +66,7 @@ describe('ConfigurationCenterPage', () => {
     const destinations = visibleConfigurationDestinations(permission => permission === Permissions.leave.policyView)
     expect(destinations.map(item => item.to)).toEqual([
       '/leave-management/policies',
+      '/leave-management/approval-workflows',
       '/leave-management/working-day-calendar',
     ])
 

@@ -21,7 +21,7 @@ export type RoleScopeType =
   | 'EmployeeType'
 export type RoleAssignmentEventType = 'Assigned' | 'EffectiveDatesChanged' | 'Revoked' | 'ScopeAdded' | 'ScopeRemoved'
 
-export interface RoleSummary { id: number; name: string; description?: string | null }
+export interface RoleSummary { id: number; name: string; description?: string | null; isCustom?: boolean }
 export interface RoleAssignmentScope { scopeType: RoleScopeType; scopeEntityId: string }
 export interface RoleAssignment {
   assignmentId: string
@@ -72,6 +72,10 @@ export interface RevokeRoleRequest { effectiveTo?: string | null; reason?: strin
 
 export function listRoles(assignableOnly = false): Promise<RoleSummary[]> {
   return request<RoleSummary[]>(() => api.get<ApiResponse<RoleSummary[]>>('/api/role-assignments/roles', { params: { assignableOnly } }))
+}
+
+export function createTenantRole(body: { name: string; description?: string; grantLeaveApproval: boolean }): Promise<RoleSummary> {
+  return request(() => api.post<ApiResponse<RoleSummary>>('/api/role-assignments/roles', body))
 }
 
 export function listAssignments(query: RoleAssignmentQuery = {}): Promise<PagedResult<RoleAssignment>> {

@@ -17,6 +17,9 @@ public sealed class RoleAssignmentsController(IRoleAssignmentService service) : 
     public async Task<ActionResult<ApiResponse<PagedResult<RoleManagementCandidateDto>>>> Candidates([FromQuery] PagedQueryModel query, CancellationToken ct) => (await service.GetCandidatesAsync(query, ct)).ToActionResult();
     [HttpGet("roles")][HasPermission(Permissions.RoleManagement.AssignmentView)]
     public async Task<ActionResult<ApiResponse<IReadOnlyList<RoleSummary>>>> Roles([FromQuery] bool assignableOnly, CancellationToken ct) => (await service.GetRolesAsync(assignableOnly, ct)).ToActionResult();
+    [HttpPost("roles")][HasPermission(Permissions.RoleManagement.Manage)]
+    public async Task<ActionResult<ApiResponse<RoleSummary>>> CreateRole(CreateTenantRole input, CancellationToken ct) =>
+        (await service.CreateRoleAsync(input, ct)).ToActionResult();
     [HttpGet("users/{userId:guid}")][HasPermission(Permissions.RoleManagement.AssignmentView)]
     public async Task<ActionResult<ApiResponse<IReadOnlyList<RoleAssignmentDto>>>> GetUserAssignments(Guid userId, CancellationToken ct) => (await service.GetUserAssignmentsAsync(userId, ct)).ToActionResult();
     [HttpPost("users/{userId:guid}")][HasPermission(Permissions.RoleManagement.AssignmentManage)]

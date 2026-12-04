@@ -8,11 +8,13 @@ public sealed class LeaveRequestReadService : ILeaveRequestReadService
 {
     private readonly IHrmsDbContext _db;
     private readonly IEmployeeIdentityResolver _identity;
+    private readonly LeaveWorkflowService? _workflow;
 
-    public LeaveRequestReadService(IHrmsDbContext db, IEmployeeIdentityResolver identity)
+    public LeaveRequestReadService(IHrmsDbContext db, IEmployeeIdentityResolver identity, LeaveWorkflowService? workflow = null)
     {
         _db = db;
         _identity = identity;
+        _workflow = workflow;
     }
 
     public async Task<Result<PagedResult<LeaveRequestListItemDto>>> GetMineAsync(int page, int pageSize, CancellationToken cancellationToken = default)
@@ -36,7 +38,10 @@ public sealed class LeaveRequestReadService : ILeaveRequestReadService
         var identity = await _identity.ResolveCurrentAsync(cancellationToken);
         if (!identity.Succeeded) return Result<LeaveRequestDetailDto>.Failure(identity.Status, identity.Message, identity.Errors);
 
-        var request = await _db.LeaveRequests.AsNoTracking()
+        var requests = _db.LeaveRequests.AsNoTracking();
+        if (_workflow?.IsEnabled == true)
+            requests = requests.Include(x => x.ApprovalSteps);
+        var request = await requests
             .Include(x => x.LeaveType).Include(x => x.LeavePeriod).Include(x => x.Days).Include(x => x.Events)
             .SingleOrDefaultAsync(x => x.Id == requestId && x.TenantId == identity.Value!.TenantId && x.EmployeeId == identity.Value.EmployeeId, cancellationToken);
         if (request is null) return Result<LeaveRequestDetailDto>.NotFound("Leave request was not found.");
@@ -47,6 +52,9 @@ public sealed class LeaveRequestReadService : ILeaveRequestReadService
             request.Status, request.SubmittedAtUtc, request.LeavePeriodId, request.LeavePeriod!.Code,
             request.LeavePeriod.Name, request.LeavePolicyVersionId,
             request.Days.OrderBy(x => x.Date).ThenBy(x => x.Id).Select(x => new LeaveRequestDetailDayDto(x.Date, x.RequestedQuantity, x.ChargeableQuantity, x.DayClassification, x.CalculationReason, x.IsEmployeeRequested)).ToList(),
-            request.Events.OrderBy(x => x.OccurredAtUtc).ThenBy(x => x.Id).Select(x => new LeaveRequestEventDto(x.EventType, x.OccurredAtUtc)).ToList()));
+            request.Events.OrderBy(x => x.OccurredAtUtc).ThenBy(x => x.Id).Select(x => new LeaveRequestEventDto(x.EventType, x.OccurredAtUtc)).ToList())
+        {
+            ApprovalSteps = request.ApprovalSteps.OrderBy(x => x.Position).Select(LeaveWorkflowService.Describe).ToArray()
+        });
     }
 }

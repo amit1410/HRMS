@@ -83,14 +83,14 @@ public sealed class LeavePolicyResolver : ILeavePolicyResolver
         var versionIds = versions.Select(x => x.Id).ToList();
         var rules = await _db.LeavePolicyRules.AsNoTracking().Where(x => x.TenantId == tenantId && x.IsActive && versionIds.Contains(x.LeavePolicyVersionId) && x.LeaveTypeId == leaveTypeId).ToListAsync(ct);
         var sets = await _db.LeavePolicyApplicabilitySets.AsNoTracking().Where(x => x.TenantId == tenantId && versionIds.Contains(x.LeavePolicyVersionId)).ToListAsync(ct);
+        var setsByVersion = sets.ToLookup(row => row.LeavePolicyVersionId);
         var candidates = new List<Candidate>();
         foreach (var rule in rules)
         {
             var version = versions.Single(x => x.Id == rule.LeavePolicyVersionId);
-            var matching = sets.Where(x => x.LeavePolicyVersionId == version.Id && Matches(x, h)).ToList();
-            // Zero sets is the explicit tenant-wide default; otherwise the matching set with the greatest
-            // number of populated dimensions determines this version's specificity.
-            var specificity = sets.Any(x => x.LeavePolicyVersionId == version.Id) ? matching.Select(Specificity).DefaultIfEmpty(-1).Max() : 0;
+            var groups = LeaveApplicability.ReadGroups(setsByVersion[version.Id]).ToList();
+            var specificity = groups.Count == 0 || groups.Any(group => group.Specificity == 0) ? 0
+                : groups.Where(group => group.Matches(h)).Select(group => group.Specificity).DefaultIfEmpty(-1).Max();
             if (specificity >= 0) candidates.Add(new(version, rule, specificity));
         }
         if (candidates.Count == 0) return Failure(LeavePolicyResolutionStatus.NoPolicy, tenantId, employeeId, leaveTypeId, effectiveDate, "No published policy applies to this LeaveType and effective employment.");
@@ -110,20 +110,6 @@ public sealed class LeavePolicyResolver : ILeavePolicyResolver
         var winner = winners[0];
         return new(LeavePolicyResolutionStatus.Resolved, tenantId, employeeId, leaveTypeId, effectiveDate, winner.Version.LeavePolicyId, winner.Version.Id, winner.Rule.Id, winner.Version.Priority, winner.Specificity, "A unique published policy rule was resolved.", diagnosticCandidates);
     }
-
-    private static bool Matches(LeavePolicyApplicabilitySet s, EffectiveEmploymentSnapshot h) =>
-        (!s.Gender.HasValue || s.Gender == h.Gender) &&
-        (!s.HoldingCompanyId.HasValue || s.HoldingCompanyId == h.HoldingCompanyId) && (!s.LobId.HasValue || s.LobId == h.LobId) &&
-        (!s.OrganisationId.HasValue || s.OrganisationId == h.OrganisationId) && (!s.DepartmentId.HasValue || s.DepartmentId == h.DepartmentId) &&
-        (!s.SubDepartmentId.HasValue || s.SubDepartmentId == h.SubDepartmentId) && (!s.SectionId.HasValue || s.SectionId == h.SectionId) &&
-        (!s.SubSectionId.HasValue || s.SubSectionId == h.SubSectionId) && (!s.FunctionId.HasValue || s.FunctionId == h.FunctionId) &&
-        (!s.SubFunctionId.HasValue || s.SubFunctionId == h.SubFunctionId) && (!s.GradeId.HasValue || s.GradeId == h.GradeId) &&
-        (!s.DesignationId.HasValue || s.DesignationId == h.DesignationId) && (!s.EmployeeTypeId.HasValue || s.EmployeeTypeId == h.EmployeeTypeId) &&
-        (!s.CountryLocationId.HasValue || s.CountryLocationId == h.CountryLocationId) && (!s.WorkLocationId.HasValue || s.WorkLocationId == h.WorkLocationId) &&
-        (!s.CostCenterId.HasValue || s.CostCenterId == h.CostCenterId);
-
-    private static int Specificity(LeavePolicyApplicabilitySet s) =>
-        (s.Gender.HasValue ? 1 : 0) + new Guid?[] { s.HoldingCompanyId, s.LobId, s.OrganisationId, s.DepartmentId, s.SubDepartmentId, s.SectionId, s.SubSectionId, s.FunctionId, s.SubFunctionId, s.GradeId, s.DesignationId, s.EmployeeTypeId, s.CountryLocationId, s.WorkLocationId, s.CostCenterId }.Count(x => x.HasValue);
 
     private static IReadOnlyList<LeavePolicyResolutionCandidate> candidatesForDiagnostic(IEnumerable<Candidate> source, Candidate? winner) => source.Select(x => new LeavePolicyResolutionCandidate(x.Version.LeavePolicyId, x.Version.Id, x.Rule.Id, x.Version.LeavePolicy!.Code, x.Version.LeavePolicy.Name, x.Version.VersionNumber, x.Version.Status, x.Version.EffectiveFrom, x.Version.EffectiveTo, x.Version.Priority, x.Specificity, winner?.Version.Id == x.Version.Id && winner.Rule.Id == x.Rule.Id)).ToList();
 

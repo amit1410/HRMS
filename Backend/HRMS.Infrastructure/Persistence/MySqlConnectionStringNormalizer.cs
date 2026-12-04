@@ -13,21 +13,21 @@ internal static class MySqlConnectionStringNormalizer
 
     /// <summary>
     /// MySql.Data on Windows can fail local development TLS negotiation with
-    /// "No credentials are available in the security package". Development has
-    /// no requirement to encrypt loopback traffic, so make the provider's
-    /// explicit no-TLS value authoritative and remove conflicting TLS material.
-    /// Production strings are returned unchanged.
+    /// "No credentials are available in the security package". Keep the no-TLS
+    /// development fallback for unverified connections. Preserve explicitly
+    /// verified TLS settings, including the CA, for protected databases.
     /// </summary>
     internal static string ForRuntime(string connectionString, bool isDevelopment)
     {
         if (!isDevelopment)
             return connectionString;
 
-        var builder = new MySqlConnectionStringBuilder(connectionString)
-        {
-            SslMode = MySqlSslMode.Disabled,
-            AllowPublicKeyRetrieval = true
-        };
+        var builder = new MySqlConnectionStringBuilder(connectionString);
+        if (builder.SslMode is MySqlSslMode.VerifyCA or MySqlSslMode.VerifyFull)
+            return connectionString;
+
+        builder.SslMode = MySqlSslMode.Disabled;
+        builder.AllowPublicKeyRetrieval = true;
 
         foreach (var key in TlsMaterialKeys)
             builder.Remove(key);

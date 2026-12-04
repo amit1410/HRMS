@@ -60,7 +60,8 @@ public class EmployeeConfiguration : IEntityTypeConfiguration<Employee>
         // Both the employee code and the work email identify a person within their organization, so both
         // are unique per tenant rather than globally.
         builder.HasIndex(e => new { e.TenantId, e.EmployeeCode }).IsUnique();
-        builder.HasIndex(e => new { e.TenantId, e.Email }).IsUnique();
+        builder.Property(e => e.OfficialEmailKey).HasMaxLength(256);
+        builder.HasIndex(e => new { e.TenantId, e.OfficialEmailKey }).IsUnique();
 
         // Supports the list filters and the "does anything still reference this?" checks made before a
         // department, designation or manager is deleted.

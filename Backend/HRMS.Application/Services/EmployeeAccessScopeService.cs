@@ -138,6 +138,35 @@ public sealed class EmployeeAccessScopeService(
         if (assignments.Any(x => x.Scopes.Count == 0 && x.AssignmentSource != RoleAssignmentSource.System))
             return _ => true;
 
+        return BuildScopedAssignmentsPredicate(assignments, effectiveDate);
+    }
+
+    public async Task<Expression<Func<Employee, bool>>> BuildLeaveApprovalRoleScopePredicateAsync(
+        DateOnly effectiveDate, CancellationToken cancellationToken = default)
+    {
+        if (tenantContext.UserId is not Guid userId || tenantContext.TenantId is not Guid tenantId)
+            return _ => false;
+
+        var approvalRoleIds = from grant in db.RolePermissions
+                              join permission in db.Permissions on grant.PermissionId equals permission.Id
+                              join role in db.Roles on grant.RoleId equals role.Id
+                              where permission.Name == Permissions.Leave.Approve && role.Name != RoleNames.Manager
+                              select role.Id;
+        var assignments = await db.UserRoles.AsNoTracking().Include(x => x.Scopes).Include(x => x.Role)
+            .Where(x => x.TenantId == tenantId && x.UserId == userId && approvalRoleIds.Contains(x.RoleId) &&
+                        x.EffectiveFrom <= effectiveDate && (x.EffectiveTo == null || x.EffectiveTo >= effectiveDate))
+            .ToListAsync(cancellationToken);
+        if (assignments.Any(x => x.Scopes.Count == 0 &&
+                (x.AssignmentSource != RoleAssignmentSource.System || x.Role!.Name is
+                    RoleNames.SuperAdmin or RoleNames.TenantAdmin or RoleNames.HRAdmin)))
+            return _ => true;
+
+        return BuildScopedAssignmentsPredicate(assignments, effectiveDate);
+    }
+
+    private static Expression<Func<Employee, bool>> BuildScopedAssignmentsPredicate(
+        IReadOnlyList<UserRole> assignments, DateOnly effectiveDate)
+    {
         var employee = Expression.Parameter(typeof(Employee), "employee");
         Expression? body = null;
         foreach (var assignment in assignments.Where(x => x.Scopes.Count > 0))

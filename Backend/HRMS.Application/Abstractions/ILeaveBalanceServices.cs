@@ -16,6 +16,7 @@ public interface ILeaveBalanceTransactionPoster
 
 public interface ILeaveBalanceImportService
 {
+    Task<Result<byte[]>> CreateTemplateAsync(CancellationToken cancellationToken = default);
     Task<Result<LeaveBalanceImportBatchDto>> ValidateAsync(string fileName, Stream content, CancellationToken cancellationToken = default);
     Task<Result<LeaveBalanceImportBatchDto>> CommitAsync(Guid batchId, CancellationToken cancellationToken = default);
     Task<Result<LeaveBalanceImportBatchDto>> GetAsync(Guid batchId, CancellationToken cancellationToken = default);

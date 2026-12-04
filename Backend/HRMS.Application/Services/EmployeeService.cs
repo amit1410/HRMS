@@ -346,6 +346,9 @@ public class EmployeeService : IEmployeeService
             return Result<EmployeeDto>.Invalid("effectiveFrom", "Initial employment must be effective from the date of joining.");
 
         var email = Normalize(request.Contact.OfficialEmail) ?? $"emp-{Guid.NewGuid():N}@placeholder.local";
+        if (await _db.RequiresUniqueOfficialEmailAsync(tenantId, cancellationToken) &&
+            await _db.Employees.AnyAsync(e => e.Email.Trim().ToLower() == email.ToLower(), cancellationToken))
+            return Result<EmployeeDto>.Conflict("Official email is already used by another employee.");
         var employee = new Employee { Id = Guid.NewGuid(), TenantId = tenantId, EmployeeCode = null,
             Email = email, DateOfJoining = personal.DateOfJoining };
         ApplyPersonalDetails(employee, personal,
@@ -1231,7 +1234,8 @@ public class EmployeeService : IEmployeeService
         string employeeCode, string email, Guid? excludeId, CancellationToken cancellationToken)
     {
         var normalizedCode = employeeCode.ToLowerInvariant();
-        var normalizedEmail = email.ToLowerInvariant();
+        var normalizedEmail = email.Trim().ToLowerInvariant();
+        var uniqueEmail = await _db.RequiresUniqueOfficialEmailAsync(_tenantContext.TenantId!.Value, cancellationToken);
 
         var candidates = _db.Employees.AsNoTracking();
         if (excludeId is Guid exclude)
@@ -1240,7 +1244,7 @@ public class EmployeeService : IEmployeeService
         }
 
         var clashes = await candidates
-            .Where(e => (e.EmployeeCode ?? string.Empty).ToLower() == normalizedCode || e.Email.ToLower() == normalizedEmail)
+            .Where(e => (e.EmployeeCode ?? string.Empty).ToLower() == normalizedCode || (uniqueEmail && e.Email.Trim().ToLower() == normalizedEmail))
             .Select(e => new { e.EmployeeCode, e.Email })
             .ToListAsync(cancellationToken);
 

@@ -78,6 +78,34 @@ public class SeedDataTests
     }
 
     [Fact]
+    public async Task Welcome_invitation_defaults_grant_HRAdmin_without_granting_lower_roles_or_replacing_revocations()
+    {
+        var cancellation = TestContext.Current.CancellationToken;
+        using var db = new SqliteInMemoryDatabase();
+        await db.SeedAsync();
+        var hrAdmin = SeedData.RoleId(RoleNames.HRAdmin);
+        var unauthorizedRoles = new[] { RoleNames.Employee, RoleNames.Manager, RoleNames.HRManager }
+            .Select(SeedData.RoleId).ToArray();
+        var permissionIds = new[] { DomainPermissions.WelcomeInvitation.View, DomainPermissions.WelcomeInvitation.Send,
+            DomainPermissions.WelcomeInvitation.Resend, DomainPermissions.WelcomeInvitation.Retry, DomainPermissions.WelcomeInvitation.ViewHistory }
+            .Select(SeedData.PermissionId).ToArray();
+        var send = SeedData.PermissionId(DomainPermissions.WelcomeInvitation.Send);
+        await using (var context = db.CreateContext(new TestTenantContext()))
+        {
+            var grants = await context.RolePermissions.Where(x => permissionIds.Contains(x.PermissionId)).ToListAsync(cancellation);
+            Assert.Equal(permissionIds.Order(), grants.Where(x => x.RoleId == hrAdmin).Select(x => x.PermissionId).Order());
+            Assert.DoesNotContain(grants, x => unauthorizedRoles.Contains(x.RoleId));
+            context.RolePermissions.Remove(Assert.Single(grants, x => x.RoleId == hrAdmin && x.PermissionId == send));
+            await context.SaveChangesAsync(cancellation);
+        }
+
+        await db.SeedAsync();
+
+        await using var verify = db.CreateContext(new TestTenantContext());
+        Assert.False(await verify.RolePermissions.AnyAsync(x => x.RoleId == hrAdmin && x.PermissionId == send, cancellation));
+    }
+
+    [Fact]
     public async Task Permission_provisioning_preserves_legacy_id_and_role_assignments_while_adding_missing_names()
     {
         using var db = new SqliteInMemoryDatabase();

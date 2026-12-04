@@ -11,7 +11,8 @@ namespace HRMS.Infrastructure.Email;
 /// <summary>Hostinger-ready SMTP adapter. Credentials are read only from configuration.</summary>
 public sealed class SmtpEmailSender(
     IConfiguration configuration,
-    ILogger<SmtpEmailSender> logger) : IEmailSender
+    ILogger<SmtpEmailSender> logger,
+    string emailSection = "Email") : IEmailSender
 {
     private readonly ISmtpEmailTransport transport = new SmtpClientEmailTransport();
 
@@ -23,7 +24,7 @@ public sealed class SmtpEmailSender(
 
     public async Task SendWelcomeInviteAsync(WelcomeEmailMessage message, CancellationToken cancellationToken = default)
     {
-        var settings = ReadSettings(configuration);
+        var settings = ReadSettings();
         if (string.IsNullOrWhiteSpace(settings.Host) || string.IsNullOrWhiteSpace(settings.FromEmail))
             throw new InvalidOperationException("Email SMTP configuration is incomplete.");
 
@@ -35,12 +36,16 @@ public sealed class SmtpEmailSender(
             IsBodyHtml = false
         };
         mail.To.Add(message.RecipientEmail);
-        await SendAsync(settings, mail, cancellationToken);
+        await SendAsync(settings, mail, cancellationToken, includeServerResponse: false);
+        var loopbackLink = Uri.TryCreate(message.InviteUrl, UriKind.Absolute, out var inviteUri)
+            && (inviteUri.IsLoopback || inviteUri.Host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase));
+        logger.LogInformation("Welcome invitation SMTP accepted an email. From {FromAddress}, Host {SmtpHost}, Port {SmtpPort}, LoopbackLink {LoopbackLink}.",
+            mail.From!.Address, settings.Host, settings.Port, loopbackLink);
     }
 
     public async Task SendLeaveNotificationAsync(LeaveNotificationEmailMessage message, CancellationToken cancellationToken = default)
     {
-        var settings = ReadSettings(configuration);
+        var settings = ReadSettings();
         if (string.IsNullOrWhiteSpace(settings.Host) || string.IsNullOrWhiteSpace(settings.FromEmail))
             throw new InvalidOperationException("Email SMTP configuration is incomplete.");
         using var mail = new MailMessage
@@ -56,7 +61,7 @@ public sealed class SmtpEmailSender(
 
     public async Task<string?> SendPasswordResetOtpAsync(OtpDeliveryMessage message, CancellationToken cancellationToken = default)
     {
-        var settings = ReadSettings(configuration);
+        var settings = ReadSettings();
         if (string.IsNullOrWhiteSpace(settings.Host) || string.IsNullOrWhiteSpace(settings.FromEmail)) throw new InvalidOperationException("Email SMTP configuration is incomplete.");
         using var mail = new MailMessage
         {
@@ -66,7 +71,9 @@ public sealed class SmtpEmailSender(
             IsBodyHtml = false
         };
         mail.To.Add(message.Destination);
-        await SendAsync(settings, mail, cancellationToken);
+        await SendAsync(settings, mail, cancellationToken, includeServerResponse: false);
+        logger.LogInformation("Tenant recovery SMTP accepted an OTP email. From {FromAddress}, Host {SmtpHost}, Port {SmtpPort}.",
+            mail.From!.Address, settings.Host, settings.Port);
         return null;
     }
 
@@ -81,7 +88,7 @@ public sealed class SmtpEmailSender(
 
     private async Task SendPlatformMailAsync(string recipient, string subject, string body, CancellationToken cancellationToken)
     {
-        var settings = ReadSettings(configuration);
+        var settings = ReadSettings();
         if (string.IsNullOrWhiteSpace(settings.Host) || string.IsNullOrWhiteSpace(settings.FromEmail)) throw new InvalidOperationException("Email SMTP configuration is incomplete.");
         using var mail = new MailMessage { From = new MailAddress(settings.FromEmail, settings.FromName), Subject = subject, Body = body, IsBodyHtml = false };
         mail.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(
@@ -91,7 +98,7 @@ public sealed class SmtpEmailSender(
         await SendAsync(settings, mail, cancellationToken);
     }
 
-    private async Task SendAsync(SmtpEmailSettings settings, MailMessage mail, CancellationToken cancellationToken)
+    private async Task SendAsync(SmtpEmailSettings settings, MailMessage mail, CancellationToken cancellationToken, bool includeServerResponse = true)
     {
         try
         {
@@ -103,16 +110,24 @@ public sealed class SmtpEmailSender(
         }
         catch (SmtpException exception)
         {
-            logger.LogError(exception,
-                "SMTP delivery failed. StatusCode {SmtpStatusCode} ({SmtpStatusCodeValue}), ServerResponse {SmtpServerResponse}, Host {SmtpHost}, Port {SmtpPort}, From {SmtpFrom}, Recipient {SmtpRecipient}, EnableSsl {SmtpEnableSsl}.",
-                exception.StatusCode,
-                (int)exception.StatusCode,
-                exception.Message,
-                settings.Host,
-                settings.Port,
-                mail.From?.Address,
-                string.Join(",", mail.To.Select(x => x.Address)),
-                settings.EnableSsl);
+            if (includeServerResponse)
+            {
+                logger.LogError(exception,
+                    "SMTP delivery failed. StatusCode {SmtpStatusCode} ({SmtpStatusCodeValue}), ServerResponse {SmtpServerResponse}, Host {SmtpHost}, Port {SmtpPort}, From {SmtpFrom}, Recipient {SmtpRecipient}, EnableSsl {SmtpEnableSsl}.",
+                    exception.StatusCode,
+                    (int)exception.StatusCode,
+                    exception.Message,
+                    settings.Host,
+                    settings.Port,
+                    mail.From?.Address,
+                    string.Join(",", mail.To.Select(x => x.Address)),
+                    settings.EnableSsl);
+            }
+            else
+            {
+                logger.LogError("SMTP delivery failed. StatusCode {SmtpStatusCode}, Host {SmtpHost}, Port {SmtpPort}.",
+                    (int)exception.StatusCode, settings.Host, settings.Port);
+            }
             var kind = HasTimeoutFailure(exception) ? EmailDeliveryFailureKind.Timeout : HasNetworkFailure(exception) ? EmailDeliveryFailureKind.Network : IsAuthenticationFailure(exception) ? EmailDeliveryFailureKind.Authentication : EmailDeliveryFailureKind.Server;
             var message = kind switch
             {
@@ -157,14 +172,18 @@ public sealed class SmtpEmailSender(
         _ => false
     };
 
-    private static SmtpEmailSettings ReadSettings(IConfiguration configuration) => new(
-        configuration["Email:Smtp:Host"] ?? configuration["Email:SmtpHost"],
-        configuration.GetValue("Email:Smtp:Port", configuration.GetValue("Email:SmtpPort", 587)),
-        configuration.GetValue("Email:Smtp:EnableSsl", configuration.GetValue("Email:EnableSsl", true)),
-        configuration["Email:Smtp:Username"] ?? configuration["Email:SmtpUsername"],
-        configuration["Email:Smtp:Password"] ?? configuration["Email:SmtpPassword"],
-        configuration["Email:FromEmail"],
-        configuration["Email:FromName"] ?? string.Empty);
+    private SmtpEmailSettings ReadSettings()
+    {
+        var email = configuration.GetSection(emailSection);
+        return new SmtpEmailSettings(
+            email["Smtp:Host"] ?? email["SmtpHost"],
+            email.GetValue("Smtp:Port", email.GetValue("SmtpPort", 587)),
+            email.GetValue("Smtp:EnableSsl", email.GetValue("EnableSsl", true)),
+            email["Smtp:Username"] ?? email["SmtpUsername"],
+            email["Smtp:Password"] ?? email["SmtpPassword"],
+            email["FromEmail"],
+            email["FromName"] ?? string.Empty);
+    }
 }
 
 internal sealed record SmtpEmailSettings(

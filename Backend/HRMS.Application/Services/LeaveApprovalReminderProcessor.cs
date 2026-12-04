@@ -19,6 +19,7 @@ public sealed class LeaveApprovalReminderProcessor : ILeaveApprovalReminderProce
     private readonly LeaveReminderOptions _options;
     private readonly TimeProvider _clock;
     private readonly ILogger<LeaveApprovalReminderProcessor> _logger;
+    private readonly LeaveWorkflowService? _workflow;
 
     public LeaveApprovalReminderProcessor(
         IHrmsDbContext db,
@@ -26,7 +27,8 @@ public sealed class LeaveApprovalReminderProcessor : ILeaveApprovalReminderProce
         ILeaveNotificationService notifications,
         LeaveReminderOptions options,
         TimeProvider clock,
-        ILogger<LeaveApprovalReminderProcessor> logger)
+        ILogger<LeaveApprovalReminderProcessor> logger,
+        LeaveWorkflowService? workflow = null)
     {
         _db = db;
         _managerResolver = managerResolver;
@@ -34,18 +36,28 @@ public sealed class LeaveApprovalReminderProcessor : ILeaveApprovalReminderProce
         _options = options;
         _clock = clock;
         _logger = logger;
+        _workflow = workflow;
     }
 
     public async Task<LeaveReminderProcessingResult> ProcessAsync(CancellationToken cancellationToken = default)
     {
         var now = _clock.GetUtcNow().UtcDateTime;
         var threshold = now.AddHours(-_options.InitialDelayHours);
-        var requests = await _db.LeaveRequests.AsNoTracking()
-            .Where(x => x.Status == LeaveRequestStatus.PendingApproval && x.SubmittedAtUtc != null && x.SubmittedAtUtc <= threshold)
-            .OrderBy(x => x.SubmittedAtUtc)
-            .Take(_options.BatchSize)
-            .Select(x => new ReminderCandidate(x.Id, x.TenantId, x.EmployeeId, x.StartDate, x.SubmittedAtUtc!.Value))
-            .ToListAsync(cancellationToken);
+        var pending = _db.LeaveRequests.AsNoTracking().Where(x => x.Status == LeaveRequestStatus.PendingApproval && x.SubmittedAtUtc != null);
+        var candidates = _workflow?.IsEnabled == true
+            ? pending.Where(x => x.ApprovalSteps.Any(s => s.Status == LeaveApprovalStepStatus.Active && s.ActivatedAtUtc <= threshold &&
+                    (s.ApproverEmployeeId != null || s.ApproverUserId == null && s.EligibleApprovers.Any(a => a.EmployeeId != null)))
+                    || !x.ApprovalSteps.Any() && x.SubmittedAtUtc <= threshold)
+                .OrderBy(x => x.SubmittedAtUtc).Take(_options.BatchSize)
+                .Select(x => new ReminderCandidate(x.Id, x.TenantId, x.EmployeeId, x.StartDate, x.SubmittedAtUtc!.Value,
+                    x.ApprovalSteps.Where(s => s.Status == LeaveApprovalStepStatus.Active).Select(s => (Guid?)s.Id).FirstOrDefault(),
+                    x.ApprovalSteps.Where(s => s.Status == LeaveApprovalStepStatus.Active)
+                        .Select(s => s.ApproverEmployeeId ?? s.EligibleApprovers.Where(a => a.EmployeeId != null)
+                            .OrderBy(a => a.UserId).Select(a => a.EmployeeId).FirstOrDefault()).FirstOrDefault(),
+                    x.ApprovalSteps.Where(s => s.Status == LeaveApprovalStepStatus.Active).Select(s => s.ActivatedAtUtc).FirstOrDefault()))
+            : pending.Where(x => x.SubmittedAtUtc <= threshold).OrderBy(x => x.SubmittedAtUtc).Take(_options.BatchSize)
+                .Select(x => new ReminderCandidate(x.Id, x.TenantId, x.EmployeeId, x.StartDate, x.SubmittedAtUtc!.Value, null, null, null));
+        var requests = await candidates.ToListAsync(cancellationToken);
 
         var sent = 0;
         var skipped = 0;
@@ -53,24 +65,30 @@ public sealed class LeaveApprovalReminderProcessor : ILeaveApprovalReminderProce
         foreach (var request in requests)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var manager = await _managerResolver.ResolveAsync(request.EmployeeId, request.StartDate, cancellationToken);
-            if (!manager.Succeeded || manager.Value?.ManagerId is not Guid managerId)
+            var resolved = request.StepId is null
+                ? (await _managerResolver.ResolveAsync(request.EmployeeId, request.StartDate, cancellationToken)).Value?.ManagerId
+                : request.ApproverEmployeeId;
+            if (resolved is not Guid managerId)
             {
                 skipped++;
                 _logger.LogWarning("Skipping Leave approval reminder for request {LeaveRequestId}: no effective manager.", request.Id);
                 continue;
             }
 
-            var elapsed = now - request.SubmittedAtUtc.AddHours(_options.InitialDelayHours);
+            var elapsed = now - (request.StepActivatedAtUtc ?? request.SubmittedAtUtc).AddHours(_options.InitialDelayHours);
             var occurrence = elapsed.Ticks / TimeSpan.FromHours(_options.RepeatIntervalHours).Ticks;
-            var occurrenceKey = $"{request.Id:N}:{occurrence}";
+            var occurrenceKey = request.StepId is Guid stepId
+                ? $"{request.Id:N}:{stepId:N}:{request.StepActivatedAtUtc?.Ticks}:{occurrence}"
+                : $"{request.Id:N}:{occurrence}";
             var claimToken = Guid.NewGuid();
             var claim = await TryClaimAsync(request, managerId, occurrenceKey, claimToken, now, cancellationToken);
             if (!claim) { skipped++; continue; }
 
             try
             {
-                var delivery = await _notifications.NotifyApprovalReminderAsync(request.Id, cancellationToken);
+                var delivery = request.StepId is Guid expectedStep
+                    ? await _notifications.NotifyWorkflowReminderAsync(request.Id, expectedStep, cancellationToken)
+                    : await _notifications.NotifyApprovalReminderAsync(request.Id, cancellationToken);
                 if (delivery == LeaveNotificationDeliveryResult.Failed)
                 {
                     failed++;
@@ -172,5 +190,6 @@ public sealed class LeaveApprovalReminderProcessor : ILeaveApprovalReminderProce
                 .SetProperty(x => x.NextAttemptAtUtc, now.AddHours(_options.RepeatIntervalHours)), ct);
     }
 
-    private sealed record ReminderCandidate(Guid Id, Guid TenantId, Guid EmployeeId, DateOnly StartDate, DateTime SubmittedAtUtc);
+    private sealed record ReminderCandidate(Guid Id, Guid TenantId, Guid EmployeeId, DateOnly StartDate, DateTime SubmittedAtUtc,
+        Guid? StepId, Guid? ApproverEmployeeId, DateTime? StepActivatedAtUtc);
 }

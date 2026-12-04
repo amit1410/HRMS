@@ -16,6 +16,9 @@ export interface PlatformTenant {
   email?: string | null
   phone?: string | null
   address?: string | null
+}
+
+export interface PlatformTenantOnboardingResult extends PlatformTenant {
   initialAdminEmail?: string | null
   developmentTemporaryPassword?: string | null
 }
@@ -66,7 +69,7 @@ export function getPlatformTenant(id: string) {
 }
 
 export function createPlatformTenant(body: CreatePlatformTenantRequest) {
-  return request<PlatformTenant>(() => platformApi.post<ApiResponse<PlatformTenant>>('/api/platform/tenants', body))
+  return request<PlatformTenantOnboardingResult>(() => platformApi.post<ApiResponse<PlatformTenantOnboardingResult>>('/api/platform/tenants', body))
 }
 
 export function updatePlatformTenant(id: string, body: UpdateInactivePlatformTenantRequest) {
@@ -85,7 +88,7 @@ export function deactivatePlatformTenant(id: string) {
 }
 
 export function retryPlatformTenant(id: string, body: RetryPlatformTenantRequest) {
-  return request<PlatformTenant>(() => platformApi.post<ApiResponse<PlatformTenant>>(`/api/platform/tenants/${id}/retry-provisioning`, body))
+  return request<PlatformTenantOnboardingResult>(() => platformApi.post<ApiResponse<PlatformTenantOnboardingResult>>(`/api/platform/tenants/${id}/retry-provisioning`, body))
 }
 
 export function resetTenantAdminPassword(id: string, adminEmail?: string) {

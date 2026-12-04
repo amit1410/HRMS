@@ -88,6 +88,108 @@ public sealed class EmployeeImportRecoveryMigrationPlanTests
         EmployeeImportRecoveryAuditMigrationGuard.ValidateAuditTableAbsent(false);
         Assert.Throws<InvalidOperationException>(() => EmployeeImportRecoveryAuditMigrationGuard.ValidateAuditTableAbsent(true));
     }
+
+    [Fact]
+    public void Anevra_welcome_invitation_plan_requires_exact_target_and_order()
+    {
+        var known = new[]
+        {
+            AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId,
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[0],
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[1],
+            "20261028043743_AddEmployeeImportPersistence",
+            "20261028052420_AddEmployeeImportClaimLease",
+            "20261030034652_AddEmployeeCodeConfigurationAudit",
+            "20261104173339_AddEmployeeImportRecoveryAudit",
+            "20261118120000_AddEmployeeImportMode",
+            "20261119120000_AddEmployeeImportPreparedTarget"
+        };
+        var applied = new[] { AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId };
+        AnevraWelcomeInvitationMigrationGuard.ValidateTarget(
+            AnevraWelcomeInvitationMigrationPlan.TenantId,
+            "hrms_catalog", "ANEVRA01", "anevra01", "hrms_anevra01", "MySql");
+        AnevraWelcomeInvitationMigrationGuard.ValidatePending(
+            known.Skip(applied.Length).ToArray(), applied, known);
+        EmployeeImportMigrationGuard.ValidatePlanSelection(
+            true, AnevraWelcomeInvitationMigrationPlan.Name,
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds);
+    }
+
+    [Fact]
+    public void Anevra_welcome_invitation_plan_rejects_wrong_route_or_extra_migration()
+    {
+        var applied = new[] { AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId };
+        var known = new[]
+        {
+            AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId,
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[0],
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[1]
+        };
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidateTarget(
+            AnevraWelcomeInvitationMigrationPlan.TenantId,
+            "hrms_catalog", "ANEVRA01", "web1", "hrms_anevra01", "MySql"));
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidatePending(
+            new[] { "unexpected", AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[0], AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[1] },
+            applied, new[] { known[0], "unexpected", known[1], known[2] }));
+        Assert.Throws<InvalidOperationException>(() => EmployeeImportMigrationGuard.ValidatePlanSelection(
+            false, AnevraWelcomeInvitationMigrationPlan.Name,
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds));
+        Assert.Throws<InvalidOperationException>(() => EmployeeImportMigrationGuard.ValidatePlanSelection(
+            true, null, AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds));
+    }
+
+    [Fact]
+    public void Anevra_welcome_invitation_plan_requires_active_catalog_route_and_absent_tables()
+    {
+        AnevraWelcomeInvitationMigrationGuard.ValidateCatalogRoute(
+            AnevraWelcomeInvitationMigrationPlan.TenantId, "ANEVRA01", "anevra01.localhost",
+            "anevra01", 1, "MySql");
+        AnevraWelcomeInvitationMigrationGuard.ValidateSchemaTableNames(["tenants", "employees", "users"]);
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidateCatalogRoute(
+            AnevraWelcomeInvitationMigrationPlan.TenantId, "ANEVRA01", "wrong.localhost",
+            "anevra01", 1, "MySql"));
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidateSchemaTableNames(["Tenants", "Employees", "Users", "WelcomeInvitationBatches"]));
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidateSchemaTableNames(["Tenants", "Users"]));
+    }
+    [Fact]
+    public void Anevra_plan_requires_all_production_approval_evidence()
+    {
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidateApproval(
+            true, false, true, true, true, true, "APP-42", true, "backup-ref", "restore-ref"));
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidateApproval(
+            true, true, true, true, true, true, null, false, "backup-ref", "restore-ref"));
+        AnevraWelcomeInvitationMigrationGuard.ValidateApproval(
+            true, true, true, true, true, true, "APP-42", true, "backup-ref", "restore-ref");
+    }
+
+    [Fact]
+    public void Anevra_executor_targets_only_the_second_welcome_migration()
+    {
+        var invoked = new List<string>();
+        AnevraWelcomeInvitationMigrationExecutor.ExecuteToTargetAsync(
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[1],
+            (target, _) => { invoked.Add(target); return Task.CompletedTask; }, CancellationToken.None).GetAwaiter().GetResult();
+        Assert.Equal(AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[1], Assert.Single(invoked));
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationExecutor.ExecuteToTargetAsync(
+            "20261119120000_AddEmployeeImportPreparedTarget",
+            (_, _) => Task.CompletedTask, CancellationToken.None).GetAwaiter().GetResult());
+    }
+
+    [Fact]
+    public void Anevra_plan_rejects_an_unexpected_migration_before_the_target()
+    {
+        var applied = new[] { AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId };
+        var known = new[]
+        {
+            AnevraWelcomeInvitationMigrationPlan.RequiredBaselineMigrationId,
+            "20261013130000_UnexpectedMigration",
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[0],
+            AnevraWelcomeInvitationMigrationPlan.OrderedMigrationIds[1]
+        };
+        Assert.Throws<InvalidOperationException>(() => AnevraWelcomeInvitationMigrationGuard.ValidatePending(
+            known.Skip(applied.Length).ToArray(), applied, known));
+    }
+
     [Fact]
     public void Pending_migration_set_and_approval_evidence_are_exact_and_repeat_safe()
     {

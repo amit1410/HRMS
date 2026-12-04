@@ -20,7 +20,7 @@ describe('LeaveBalanceImportPage template download', () => {
     stub.restore()
   })
 
-  it('requests the tenant-aware CSV endpoint as a blob and starts a download', async () => {
+  it('requests the tenant workbook as a blob and downloads it with an XLSX filename', async () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
     const originalCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
     const originalRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
@@ -28,7 +28,7 @@ describe('LeaveBalanceImportPage template download', () => {
     const revokeObjectURL = vi.fn()
     Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true })
     Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true })
-    stub.on('get', '/api/leave-balances/import/template', () => ({ data: new Blob(['EmployeeCode,LeaveTypeCode']) }))
+    stub.on('get', '/api/leave-balances/import/template', () => ({ data: new Blob(['PK'], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }) }))
     try {
       renderAsUser(<LeaveBalanceImportPage />, { user: makeUser({ permissions }) })
 
@@ -37,6 +37,7 @@ describe('LeaveBalanceImportPage template download', () => {
       expect(stub.callsTo('get', '/api/leave-balances/import/template')).toHaveLength(1)
       expect(stub.callsTo('get', '/api/leave-balances/import/template')[0]?.responseType).toBe('blob')
       expect(click).toHaveBeenCalledOnce()
+      expect(click.mock.instances[0]).toHaveProperty('download', 'leave-balance-import-template.xlsx')
       expect(createObjectURL).toHaveBeenCalledOnce()
     } finally {
       click.mockRestore()

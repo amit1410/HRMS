@@ -6,11 +6,17 @@ using HRMS.Infrastructure.Persistence.Catalog;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
+using MySql.Data.MySqlClient;
 using System.Net.Mail;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 if (!args.Contains("--confirm-platform-bootstrap", StringComparer.Ordinal))
     throw new InvalidOperationException("Refusing to run without explicit --confirm-platform-bootstrap intent.");
+var anevraRecovery = args.Contains("--anevra01-recovery", StringComparer.Ordinal);
+var verifyOnly = args.Contains("--verify-only", StringComparer.Ordinal);
+if (verifyOnly && !anevraRecovery)
+    throw new InvalidOperationException("Verify-only is available for the guarded ANEVRA01 recovery bootstrap.");
 
 var configuration = new ConfigurationManager();
 var repositoryRoot = FindRepositoryRoot();
@@ -37,11 +43,33 @@ if (!string.Equals(catalogProvider, "MySql", StringComparison.OrdinalIgnoreCase)
     throw new InvalidOperationException("Platform bootstrap supports Database:CatalogProvider=MySql or SqlServer.");
 if (string.IsNullOrWhiteSpace(configuration["ConnectionStrings:Catalog"]))
     throw new InvalidOperationException("Missing required setting: ConnectionStrings:Catalog.");
+if (anevraRecovery)
+    AnevraRecoveryBootstrap.VerifyConfiguration(configuration, environmentName, repositoryRoot, catalogProvider);
 configuration["Sharding:CacheSeconds"] = "30";
 configuration["Sharding:UnknownHostCacheSeconds"] = "5";
 
 Console.WriteLine($"Environment: {environmentName}");
 Console.WriteLine($"Catalog provider: {catalogProvider}");
+
+var services = new ServiceCollection();
+services.AddSingleton<IConfiguration>(configuration);
+services.AddSingleton<TimeProvider>(TimeProvider.System);
+services.AddSingleton<IPlatformContext, BootstrapPlatformContext>();
+services.AddPlatformAdminBootstrapInfrastructure(configuration);
+using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = false });
+using var scope = provider.CreateScope();
+var catalog = scope.ServiceProvider.GetRequiredService<HrmsCatalogDbContext>();
+
+if (anevraRecovery)
+    await AnevraRecoveryBootstrap.OpenVerifiedCatalogAsync(catalog);
+else
+    await VerifyCatalogIdentityAsync(catalog);
+await VerifyCatalogPrerequisitesAsync(catalog, anevraRecovery);
+if (verifyOnly)
+{
+    Console.WriteLine("ANEVRA01_PLATFORM_BOOTSTRAP_PREREQUISITES_PASS");
+    return;
+}
 
 var email = ReadRequired("Platform administrator email");
 var firstName = ReadRequired("First name");
@@ -52,18 +80,6 @@ try
 {
     if (!string.Equals(password, confirm, StringComparison.Ordinal)) throw new InvalidOperationException("Passwords do not match.");
     ValidateEmail(email);
-
-    var services = new ServiceCollection();
-    services.AddSingleton<IConfiguration>(configuration);
-    services.AddSingleton<TimeProvider>(TimeProvider.System);
-    services.AddSingleton<IPlatformContext, BootstrapPlatformContext>();
-    services.AddPlatformAdminBootstrapInfrastructure(configuration);
-    using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = false });
-    using var scope = provider.CreateScope();
-    var catalog = scope.ServiceProvider.GetRequiredService<HrmsCatalogDbContext>();
-
-    await VerifyCatalogIdentityAsync(catalog);
-    await VerifyCatalogPrerequisitesAsync(catalog);
 
     var normalized = email.ToUpperInvariant();
     if (await catalog.PlatformUsers.AnyAsync(x => x.NormalizedEmail == normalized))
@@ -231,7 +247,7 @@ static async Task VerifyCatalogIdentityAsync(HrmsCatalogDbContext catalog)
     }
 }
 
-static async Task VerifyCatalogPrerequisitesAsync(HrmsCatalogDbContext catalog)
+static async Task VerifyCatalogPrerequisitesAsync(HrmsCatalogDbContext catalog, bool anevraRecovery)
 {
     var migrations = (await catalog.Database.GetAppliedMigrationsAsync()).ToArray();
     var expectedMigrations = ConnectionProvider(catalog) is "MySql"
@@ -248,6 +264,8 @@ static async Task VerifyCatalogPrerequisitesAsync(HrmsCatalogDbContext catalog)
             "20260905142921_AddTenantDatabaseProvider",
             "20260906130913_AddPlatformIdentity"
         };
+    if (anevraRecovery)
+        expectedMigrations = [.. expectedMigrations, "20261008130000_AddPlatformPasswordRecovery"];
     if (!migrations.SequenceEqual(expectedMigrations, StringComparer.Ordinal))
         throw new InvalidOperationException("Catalog migration prerequisites are not satisfied.");
 
@@ -287,4 +305,48 @@ file sealed class BootstrapPlatformContext : IPlatformContext
     public Guid? UserId => null;
     public int? SecurityRevision => null;
     public bool HasSecurityRevision => false;
+}
+
+file static class AnevraRecoveryBootstrap
+{
+    private const string Database = "hrms_catalog_anevra01_recovery";
+    private const int Port = 54198;
+    private const string ServerUuid = "b67ecfdc-ea69-11f1-883e-a82bdd4e8222";
+    private const string CaHash = "03FD52CC05464078B7BBB61A07347C350DCCB1B7B13936A98B8D7BFFD3343833";
+
+    public static void VerifyConfiguration(IConfiguration configuration, string environment, string root, string provider)
+    {
+        if (environment != "Development" || !string.Equals(provider, "MySql", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("ANEVRA01 recovery bootstrap requires Development and MySQL.");
+
+        var expectedCa = Path.Combine(root, ".anevra01-september-recovery", "recovery-mysql-ca.pem");
+        var options = new MySqlConnectionStringBuilder(configuration["ConnectionStrings:Catalog"]);
+        if (options.Server != "127.0.0.1" || options.Port != Port || options.Database != Database
+            || options.SslMode != MySqlSslMode.VerifyCA || options.UserID != "root"
+            || !string.Equals(options.SslCa, expectedCa, StringComparison.OrdinalIgnoreCase)
+            || !File.Exists(expectedCa))
+            throw new InvalidOperationException("ANEVRA01 recovery bootstrap connection settings do not match the approved target.");
+
+        using var certificate = File.OpenRead(expectedCa);
+        if (Convert.ToHexString(SHA256.HashData(certificate)) != CaHash)
+            throw new InvalidOperationException("ANEVRA01 recovery bootstrap CA hash did not match.");
+    }
+
+    public static async Task OpenVerifiedCatalogAsync(HrmsCatalogDbContext catalog)
+    {
+        await catalog.Database.OpenConnectionAsync();
+        var connection = (MySqlConnection)catalog.Database.GetDbConnection();
+        await using var identity = new MySqlCommand("SELECT @@server_uuid, @@port, DATABASE(), CURRENT_USER()", connection);
+        await using (var row = await identity.ExecuteReaderAsync())
+        {
+            if (!await row.ReadAsync() || row.GetString(0) != ServerUuid || row.GetInt32(1) != Port
+                || row.GetString(2) != Database || row.GetString(3) != "root@localhost")
+                throw new InvalidOperationException("ANEVRA01 recovery bootstrap server or account did not match.");
+        }
+
+        await using var tls = new MySqlCommand("SHOW SESSION STATUS LIKE 'Ssl_cipher'", connection);
+        await using var status = await tls.ExecuteReaderAsync();
+        if (!await status.ReadAsync() || string.IsNullOrWhiteSpace(status.GetString(1)))
+            throw new InvalidOperationException("ANEVRA01 recovery bootstrap did not negotiate TLS.");
+    }
 }

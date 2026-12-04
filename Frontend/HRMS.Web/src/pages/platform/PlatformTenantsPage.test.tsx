@@ -276,6 +276,37 @@ describe('PlatformTenantsPage Development password reset', () => {
     await waitFor(() => expect(createPlatformTenant).toHaveBeenCalledWith(expect.objectContaining({ tenantName: 'New Tenant', tenantCode: 'NEW01', host: 'new.localhost', shardKey: 'newkey', databaseProvider: 'MySql', firstName: 'Ada', lastName: 'Lovelace', initialAdminEmail: 'ada@new.test' })))
   })
 
+  it('shows the initial password in a focused dialog and clears it when the page is hidden', async () => {
+    const testPassword = 'synthetic-credential'
+    createPlatformTenant.mockResolvedValue({
+      id: 'tenant-new', tenantCode: 'NEW01', tenantName: 'New Tenant', host: 'new.localhost',
+      databaseProvider: 'MySql', shardKey: 'new', status: 'Active', webUrl: 'http://new.localhost',
+      initialAdminEmail: 'ada@new.test', developmentTemporaryPassword: testPassword,
+    })
+    render(<PlatformTenantsPage />)
+
+    for (const [label, value] of [
+      ['Tenant Name', 'New Tenant'], ['Tenant Code', 'NEW01'], ['Host', 'new.localhost'],
+      ['Shard Key', 'new'], ['First Name', 'Ada'], ['Last Name', 'Lovelace'], ['Email', 'ada@new.test'],
+    ]) {
+      fireEvent.change(screen.getByLabelText(label + ' *'), { target: { value } })
+    }
+    await userEvent.click(screen.getByRole('button', { name: 'Create Tenant' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Temporary administrator password' })
+    expect(document.activeElement === dialog).toBe(true)
+    expect(dialog.querySelector('code')?.textContent === testPassword).toBe(true)
+    expect(screen.getByRole('table').textContent?.includes(testPassword)).toBe(false)
+    expect(window.localStorage.length).toBe(0)
+    expect(window.sessionStorage.length).toBe(0)
+
+    fireEvent(window, new Event('pagehide'))
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(document.body.textContent?.includes(testPassword)).toBe(false)
+    expect(screen.getByRole('row', { name: /NEW01/ })).toBeInTheDocument()
+  })
+
   it('filters tenant rows by search and status without changing the API request', async () => {
     listPlatformTenants.mockResolvedValue([
       { id: 'tenant-1', tenantCode: 'ANEVRA01', tenantName: 'Anevra Technologies', host: 'anevra01.localhost', databaseProvider: 'MySql', shardKey: 'anevra01', status: 'Active', webUrl: 'http://anevra01.localhost' },

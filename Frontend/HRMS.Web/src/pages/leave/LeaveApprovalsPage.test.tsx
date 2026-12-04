@@ -56,6 +56,33 @@ describe('LeaveApprovalsPage', () => {
     expect(await screen.findByText('You are not authorized to approve this request.')).toBeInTheDocument()
   })
 
+  it('lets an assigned supervisor reject only their active workflow step with a reason', async () => {
+    const linkedSupervisor = makeUser({ permissions: [Permissions.leave.requestViewOwn] })
+    stub.on('get', '/api/leave-approval-workflows/inbox/request-1', () => ({ data: ok({
+      ...detail, approvalSteps: [
+        { id: 'l1', versionId: 'configured-v1', position: 1, kind: 'L1Manager', status: 'Approved' },
+        { id: 'l2', versionId: 'configured-v1', position: 2, kind: 'L2Manager', status: 'Active' },
+      ],
+    }) }))
+    stub.on('post', '/api/leave-approval-workflows/request-1/steps/reject', () => ({ data: ok({
+      requestId: 'request-1', status: 'Rejected', eventType: 'Rejected', occurredAtUtc: '2026-12-02T10:00:00Z',
+    }) }))
+    stub.on('get', '/api/leave-approval-workflows/inbox', () => ({ data: ok({
+      items: [], page: 1, pageSize: 25, totalCount: 0, totalPages: 0, hasPreviousPage: false, hasNextPage: false,
+    }) }))
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const controls = userEvent.setup()
+    renderAsUser(<Routes><Route path="/leave-management/approvals" element={<LeaveApprovalsPage />} /><Route path="/leave-management/approvals/:requestId" element={<LeaveApprovalDetailPage />} /></Routes>, {
+      user: linkedSupervisor, route: '/leave-management/approvals/request-1',
+    })
+    await controls.click(await screen.findByRole('button', { name: 'Reject' }))
+    expect(await screen.findByText('Enter a rejection reason.')).toBeInTheDocument()
+    await controls.type(screen.getByLabelText(/decision reason/i), 'Coverage unavailable')
+    await controls.click(screen.getByRole('button', { name: 'Reject' }))
+    expect(await screen.findByText('Leave request rejected successfully.')).toBeInTheDocument()
+    expect(stub.calls.filter(call => call.url.endsWith('/steps/reject'))).toHaveLength(1)
+  })
+
   it('renders detail days, history, and both pending actions without a reason field', async () => {
     stub.on('get', '/api/leave-approvals/request-1', () => ({ data: ok(detail) }))
     renderAsUser(<Routes><Route path="/leave-management/approvals/:requestId" element={<LeaveApprovalDetailPage />} /></Routes>, { user, route: '/leave-management/approvals/request-1' })

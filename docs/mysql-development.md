@@ -51,11 +51,31 @@ $env:DOTNET_ENVIRONMENT = 'Development'
 dotnet run --project tools/PlatformAdminBootstrap -- --confirm-platform-bootstrap
 ```
 
-Open the platform UI at `http://platform.localhost:5173`, sign in with that administrator, and create the first
-tenant with provider `MySQL`. The UI defaults to MySQL and previews `hrms_<shardKey>`. Onboarding inserts the catalog
-row as `Inactive`, creates and migrates the shard, seeds required tenant reference data, creates the initial
-TenantAdmin, and changes both tenant copies to `Active` only after success. A failed attempt leaves the catalog row
-`Inactive` for a safe retry.
+For dashboard onboarding, provide `TenantProvisioning:MySqlUser` and `TenantProvisioning:MySqlPassword`
+through the deployment's secret provider. Configure CA-verified MySQL connections for the catalog and
+`Sharding:ManagedMySqlConnectionStringTemplate`. The managed template uses the runtime account, with a
+database name formed from a dedicated prefix followed by `{shardKey}`. Before enabling it on an existing
+catalog, inventory the existing MySQL keys in `Sharding:LegacyMySqlShardKeys` so they continue using
+`Sharding:MySqlConnectionStringTemplate`.
+
+The provisioning account needs `SELECT`, `INSERT`, and `UPDATE (Status, ModifiedDate)` on catalog
+`Tenants`, plus `SELECT` and `INSERT` on catalog `TenantBranding`. Scope its schema and migration
+privileges to the managed database prefix. Give the runtime account application read and write access
+on that prefix. It continues to use the existing catalog and legacy shard grants. MySQL 8.0 supports
+such prefix grants when `partial_revokes` is disabled. This grant syntax is deprecated and must be
+reviewed before a MySQL upgrade. See the [MySQL privilege reference](https://dev.mysql.com/doc/refman/8.0/en/partial-revokes.html).
+
+For the local recovery instance on port 54198, run `tools/Initialize-AnevraLocalTenantProvisioning.ps1`
+once under the normal Windows account. It checks the server UUID, CA and WEB2 state, then stores the
+provisioning credential in the user's DPAPI profile. The normal `tools/Start-AnevraLocalQaApi.ps1 -Runtime`
+launcher loads that profile at startup. Existing shards stay on their legacy route. New shards use
+`hrms_managed_<shardKey>`.
+
+Open the platform UI at `http://platform.localhost:5173`, sign in with that administrator, and choose
+MySQL in Create Tenant. The API registers the catalog row as Inactive, migrates and seeds the shard,
+creates the initial TenantAdmin, and activates both copies. Retry Provisioning can resume an Inactive
+tenant when the existing shard's owner and migration history can be verified. An unrelated or
+unverifiable shard requires operator inspection.
 
 The frontend runs with:
 
